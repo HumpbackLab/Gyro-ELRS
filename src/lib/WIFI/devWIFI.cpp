@@ -884,7 +884,9 @@ static void GetConfiguration(AsyncWebServerRequest *request)
     {
       mixerServos.add(flightControlConfig.GetMixerOutputServo(output));
     }
-    FlightControlFloatArrayToJson(configJson, "fc_orientation", flightControlConfig.GetOrientation(), FC_ORIENTATION_VALUE_COUNT);
+    float orientation[FC_ORIENTATION_VALUE_COUNT];
+    flightControlConfig.GetOrientation(orientation);
+    FlightControlFloatArrayToJson(configJson, "fc_orientation", orientation, FC_ORIENTATION_VALUE_COUNT);
     FlightControlFloatArrayToJson(configJson, "fc_gyro_bias", flightControlConfig.GetGyroBias(), FC_IMU_AXIS_COUNT);
     FlightControlFloatArrayToJson(configJson, "fc_accel_bias", flightControlConfig.GetAccelBias(), FC_IMU_AXIS_COUNT);
     FlightControlFloatArrayToJson(configJson, "fc_accel_scale", flightControlConfig.GetAccelScale(), FC_IMU_AXIS_COUNT);
@@ -981,7 +983,8 @@ static void GetRuntimeStatus(AsyncWebServerRequest *request)
       gyroSample.gyroDps.x, gyroSample.gyroDps.y, gyroSample.gyroDps.z};
     float transformedAccel[FC_IMU_AXIS_COUNT] = {};
     float transformedGyro[FC_IMU_AXIS_COUNT] = {};
-    const float *orientation = flightControlConfig.GetOrientation();
+    float orientation[FC_ORIENTATION_VALUE_COUNT];
+    flightControlConfig.GetOrientation(orientation);
     for (uint8_t row = 0; row < FC_IMU_AXIS_COUNT; ++row)
     {
       for (uint8_t column = 0; column < FC_IMU_AXIS_COUNT; ++column)
@@ -1312,8 +1315,8 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
     }
   }
   if (json.containsKey("fc_drift")) flightControlConfig.SetDriftAssist(nextDrift);
-  if (!flightControlConfig.Commit() && json.containsKey("fc_drift")) {
-    request->send(500, "text/plain", "Failed to persist drift assistance configuration"); return;
+  if (!flightControlConfig.Commit() && (json.containsKey("fc_drift") || json.containsKey("fc_orientation"))) {
+    request->send(500, "text/plain", "Failed to persist flight control configuration"); return;
   }
   #endif
 

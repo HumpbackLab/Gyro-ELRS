@@ -14,6 +14,31 @@
 static constexpr char FC_CONFIG_FILE[] = "/fc.json";
 static constexpr char FC_CONFIG_TEMP_FILE[] = "/fc.json.tmp";
 
+namespace {
+#if defined(PLATFORM_ESP32)
+portMUX_TYPE orientationMutex = portMUX_INITIALIZER_UNLOCKED;
+#endif
+
+// Configuration saves and flight control can run on different tasks.
+class OrientationLock
+{
+public:
+    OrientationLock()
+    {
+#if defined(PLATFORM_ESP32)
+        portENTER_CRITICAL(&orientationMutex);
+#endif
+    }
+
+    ~OrientationLock()
+    {
+#if defined(PLATFORM_ESP32)
+        portEXIT_CRITICAL(&orientationMutex);
+#endif
+    }
+};
+}
+
 FlightControlConfig flightControlConfig;
 
 void FlightControlConfig::SetDefaults()
@@ -70,6 +95,8 @@ void FlightControlConfig::SetDefaults()
 void FlightControlConfig::Load()
 {
     SetDefaults();
+    // Make the default transform available even if the file is missing or cannot be written.
+    PublishSavedOrientation(m_orientation);
 
     File file = SPIFFS.open(FC_CONFIG_FILE, "r");
     if (!file)
@@ -254,6 +281,7 @@ void FlightControlConfig::Load()
     {
         m_pwmOutputWifiValues[output] = m_pwmOutputLimits[output].centerUs;
     }
+    PublishSavedOrientation(m_orientation);
     m_modified = false;
 }
 
@@ -306,7 +334,9 @@ bool FlightControlConfig::Commit()
     {
         mixerServos.add(m_mixerOutputServo[output]);
     }
-    copyArray(m_orientation, doc["orientation"].to<JsonArray>());
+    float orientation[FC_ORIENTATION_VALUE_COUNT];
+    GetOrientation(orientation);
+    copyArray(orientation, doc["orientation"].to<JsonArray>());
     copyArray(m_gyroBias, doc["gyro_bias"].to<JsonArray>());
     copyArray(m_accelBias, doc["accel_bias"].to<JsonArray>());
     copyArray(m_accelScale, doc["accel_scale"].to<JsonArray>());
@@ -336,6 +366,7 @@ bool FlightControlConfig::Commit()
     {
         return false;
     }
+    PublishSavedOrientation(orientation);
     m_modified = false;
     ++m_revision;
     return true;
@@ -589,8 +620,32 @@ void FlightControlConfig::SetMixerOutputServo(uint8_t output, bool isServo)
     }
 }
 
+void FlightControlConfig::GetOrientation(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const
+{
+    const OrientationLock lock;
+    memcpy(orientation, m_orientation, sizeof(m_orientation));
+}
+
+bool FlightControlConfig::CopySavedOrientationIfChanged(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const
+{
+    const OrientationLock lock;
+    if (memcmp(orientation, m_savedOrientation, sizeof(m_savedOrientation)) == 0)
+    {
+        return false;
+    }
+    memcpy(orientation, m_savedOrientation, sizeof(m_savedOrientation));
+    return true;
+}
+
+void FlightControlConfig::PublishSavedOrientation(const float (&orientation)[FC_ORIENTATION_VALUE_COUNT])
+{
+    const OrientationLock lock;
+    memcpy(m_savedOrientation, orientation, sizeof(m_savedOrientation));
+}
+
 void FlightControlConfig::SetOrientation(const float *values, uint8_t count)
 {
+    const OrientationLock lock;
     if (count >= FC_ORIENTATION_VALUE_COUNT && memcmp(m_orientation, values, sizeof(m_orientation)) != 0)
     {
         memcpy(m_orientation, values, sizeof(m_orientation));

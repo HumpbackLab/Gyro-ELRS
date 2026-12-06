@@ -58,13 +58,13 @@ private:
 
 class FlightControlOrientation {
 public:
-    bool begin();
+    bool reload();
     void apply(FlightControlImuSample &sample) const;
 
 private:
     FlightControlVector3 rotate(const FlightControlVector3 &vector) const;
 
-    float _matrix[9] = {
+    float _matrix[FC_ORIENTATION_VALUE_COUNT] = {
         1.0f, 0.0f, 0.0f,
         0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 1.0f,

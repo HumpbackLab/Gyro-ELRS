@@ -322,19 +322,9 @@ FlightControlMixerOutput FlightControlMixer::mix(float throttle, float roll, flo
     return output;
 }
 
-bool FlightControlOrientation::begin()
+bool FlightControlOrientation::reload()
 {
-    const float *orientation = flightControlConfig.GetOrientation();
-    if (!orientation)
-    {
-        return true;
-    }
-
-    for (uint8_t i = 0; i < FC_ORIENTATION_VALUE_COUNT; i++)
-    {
-        _matrix[i] = orientation[i];
-    }
-    return true;
+    return flightControlConfig.CopySavedOrientationIfChanged(_matrix);
 }
 
 FlightControlVector3 FlightControlOrientation::rotate(const FlightControlVector3 &vector) const
@@ -360,7 +350,7 @@ void FlightControlOrientation::apply(FlightControlImuSample &sample) const
 
 void FlightControlRuntime::begin()
 {
-    _orientation.begin();
+    _orientation.reload();
     refreshReadyState();
     reset();
 }
@@ -686,6 +676,10 @@ void FlightControlRuntime::updateAttitudeOnly(uint32_t nowUs)
         reset();
         return;
     }
+    if (_orientation.reload())
+    {
+        reset();
+    }
 
     // FlightControl_device already schedules this function every 4 ms. Do not
     // apply a second strict microsecond gate here: millisecond scheduler jitter
@@ -754,6 +748,11 @@ void FlightControlRuntime::update(uint32_t nowUs)
     if (_driftConfigRevision != flightControlConfig.GetRevision()) {
         _drift.reset();
         _driftConfigRevision = flightControlConfig.GetRevision();
+    }
+    // Defer a change of aircraft frame until the controller is disarmed.
+    if (!_armed && _orientation.reload())
+    {
+        reset();
     }
     updateArmState();
 

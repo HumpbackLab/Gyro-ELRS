@@ -114,7 +114,8 @@ public:
     {
         return output < FC_MIXER_MAX_MOTORS && m_mixerOutputServo[output];
     }
-    const float *GetOrientation() const { return m_orientation; }
+    void GetOrientation(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const;
+    bool CopySavedOrientationIfChanged(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const;
     const float *GetGyroBias() const { return m_gyroBias; }
     const float *GetAccelBias() const { return m_accelBias; }
     const float *GetAccelScale() const { return m_accelScale; }
@@ -151,6 +152,8 @@ public:
     void SetPwmOutputWifiValue(uint8_t output, uint16_t valueUs);
 
 private:
+    void PublishSavedOrientation(const float (&orientation)[FC_ORIENTATION_VALUE_COUNT]);
+
     int16_t m_ratePid[FC_PID_TERM_COUNT] = {};
     int16_t m_rateFeedforward[FC_RATE_FF_TERM_COUNT] = {};
     int16_t m_anglePid[FC_PID_TERM_COUNT] = {};
@@ -165,6 +168,7 @@ private:
     float m_mixer[FC_MIXER_VALUE_COUNT] = {};
     bool m_mixerOutputServo[FC_MIXER_MAX_MOTORS] = {};
     float m_orientation[FC_ORIENTATION_VALUE_COUNT] = {};
+    float m_savedOrientation[FC_ORIENTATION_VALUE_COUNT] = {};
     float m_gyroBias[FC_IMU_AXIS_COUNT] = {};
     float m_accelBias[FC_IMU_AXIS_COUNT] = {};
     float m_accelScale[FC_IMU_AXIS_COUNT] = {1.0f, 1.0f, 1.0f};
