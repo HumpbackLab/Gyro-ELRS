@@ -49,7 +49,7 @@ private:
 class FlightControlMixer {
 public:
     bool begin();
-    FlightControlMixerOutput mix(float throttle, float roll, float pitch, float yaw) const;
+    FlightControlMixerOutput mix(float throttle, float roll, float pitch, float yaw, uint8_t reverseMask = 0) const;
 
 private:
     uint8_t _motorCount = 0;
@@ -110,6 +110,7 @@ private:
     FlightControlPid _pitchAnglePid;
     FlightControlPid _yawAnglePid;
     FlightControlVector3 _rateFeedforwardGain = {};
+    uint8_t _feedbackReverseMask = 0;
     FlightControlVector3 _filteredAngleRateTarget = {};
     FlightControlMixer _mixer;
     FlightControlOrientation _orientation;

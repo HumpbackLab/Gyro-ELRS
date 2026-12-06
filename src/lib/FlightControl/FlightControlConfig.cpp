@@ -7,6 +7,7 @@
 #include <FS.h>
 #if defined(PLATFORM_ESP32)
 #include <SPIFFS.h>
+#include <mutex>
 #endif
 #include <math.h>
 #include <string.h>
@@ -16,24 +17,25 @@ static constexpr char FC_CONFIG_TEMP_FILE[] = "/fc.json.tmp";
 
 namespace {
 #if defined(PLATFORM_ESP32)
-portMUX_TYPE orientationMutex = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE flightControlConfigMutex = portMUX_INITIALIZER_UNLOCKED;
+std::mutex flightControlCommitMutex;
 #endif
 
 // Configuration saves and flight control can run on different tasks.
-class OrientationLock
+class FlightControlConfigLock
 {
 public:
-    OrientationLock()
+    FlightControlConfigLock()
     {
 #if defined(PLATFORM_ESP32)
-        portENTER_CRITICAL(&orientationMutex);
+        portENTER_CRITICAL(&flightControlConfigMutex);
 #endif
     }
 
-    ~OrientationLock()
+    ~FlightControlConfigLock()
     {
 #if defined(PLATFORM_ESP32)
-        portEXIT_CRITICAL(&orientationMutex);
+        portEXIT_CRITICAL(&flightControlConfigMutex);
 #endif
     }
 };
@@ -44,8 +46,7 @@ FlightControlConfig flightControlConfig;
 void FlightControlConfig::SetDefaults()
 {
     m_drift = DriftAssistSettings{};
-    memset(m_ratePid, 0, sizeof(m_ratePid));
-    memset(m_rateFeedforward, 0, sizeof(m_rateFeedforward));
+    m_savedRateTuning = {};
     memset(m_anglePid, 0, sizeof(m_anglePid));
     for (uint8_t axis = 0; axis < FC_ANGLE_RATE_LIMIT_AXIS_COUNT; ++axis)
     {
@@ -119,13 +120,16 @@ void FlightControlConfig::Load()
     JsonArray ratePid = doc["rate_pid"].as<JsonArray>();
     for (uint8_t i = 0; i < min(ratePid.size(), (size_t)FC_PID_TERM_COUNT); ++i)
     {
-        m_ratePid[i] = ratePid[i].as<int16_t>();
+        m_savedRateTuning.pid[i] = ratePid[i].as<int16_t>();
     }
     JsonArray rateFeedforward = doc["rate_ff"].as<JsonArray>();
     for (uint8_t axis = 0; axis < min(rateFeedforward.size(), (size_t)FC_RATE_FF_TERM_COUNT); ++axis)
     {
-        m_rateFeedforward[axis] = rateFeedforward[axis].as<int16_t>();
+        m_savedRateTuning.feedforward[axis] = rateFeedforward[axis].as<int16_t>();
     }
+    const int reverseMask = doc["feedback_reverse_mask"] | -1;
+    m_savedRateTuning.feedbackReverseMask = reverseMask >= 0 && reverseMask <= FC_FEEDBACK_REVERSE_MASK
+        ? reverseMask : FC_LEGACY_FEEDBACK_REVERSE;
 
     JsonArray anglePid = doc["angle_pid"].as<JsonArray>();
     for (uint8_t i = 0; i < min(anglePid.size(), (size_t)FC_PID_TERM_COUNT); ++i)
@@ -285,17 +289,25 @@ void FlightControlConfig::Load()
     m_modified = false;
 }
 
-bool FlightControlConfig::Commit()
+bool FlightControlConfig::Commit(const FlightControlRateTuning *newRateTuning)
 {
-    if (!m_modified)
+#if defined(PLATFORM_ESP32)
+    const std::lock_guard<std::mutex> commitLock(flightControlCommitMutex);
+#endif
+    const auto savedRate = GetRateTuning();
+    const auto &rateTuning = newRateTuning ? *newRateTuning : savedRate;
+    if (!m_modified && savedRate.feedbackReverseMask == rateTuning.feedbackReverseMask &&
+        memcmp(savedRate.pid, rateTuning.pid, sizeof(rateTuning.pid)) == 0 &&
+        memcmp(savedRate.feedforward, rateTuning.feedforward, sizeof(rateTuning.feedforward)) == 0)
     {
         return true;
     }
 
     JsonDocument doc;
     driftSettingsToJson(doc["drift"].to<JsonObject>(), m_drift);
-    copyArray(m_ratePid, doc["rate_pid"].to<JsonArray>());
-    copyArray(m_rateFeedforward, doc["rate_ff"].to<JsonArray>());
+    copyArray(rateTuning.pid, doc["rate_pid"].to<JsonArray>());
+    copyArray(rateTuning.feedforward, doc["rate_ff"].to<JsonArray>());
+    if (!rateTuning.UsesLegacyFeedback()) doc["feedback_reverse_mask"] = rateTuning.feedbackReverseMask;
     copyArray(m_anglePid, doc["angle_pid"].to<JsonArray>());
     copyArray(m_angleRateLimitDps, doc["angle_rate_limits_dps"].to<JsonArray>());
     doc["dterm_lpf_hz"] = m_dtermLpfHz;
@@ -367,7 +379,11 @@ bool FlightControlConfig::Commit()
         return false;
     }
     PublishSavedOrientation(orientation);
-    m_modified = false;
+    {
+        const FlightControlConfigLock lock;
+        m_savedRateTuning = rateTuning;
+        m_modified = false;
+    }
     ++m_revision;
     return true;
 }
@@ -397,22 +413,10 @@ bool FlightControlConfig::DriftChannelCompatible() const
         !(m_wifiCoexistEnabled && channel == m_wifiCoexistChannel);
 }
 
-void FlightControlConfig::SetRatePid(uint8_t index, int16_t value)
+FlightControlRateTuning FlightControlConfig::GetRateTuning() const
 {
-    if (index < FC_PID_TERM_COUNT && m_ratePid[index] != value)
-    {
-        m_ratePid[index] = value;
-        m_modified = true;
-    }
-}
-
-void FlightControlConfig::SetRateFeedforward(uint8_t axis, int16_t value)
-{
-    if (axis < FC_RATE_FF_TERM_COUNT && m_rateFeedforward[axis] != value)
-    {
-        m_rateFeedforward[axis] = value;
-        m_modified = true;
-    }
+    const FlightControlConfigLock lock;
+    return m_savedRateTuning;
 }
 
 void FlightControlConfig::SetAnglePid(uint8_t index, int16_t value)
@@ -622,13 +626,13 @@ void FlightControlConfig::SetMixerOutputServo(uint8_t output, bool isServo)
 
 void FlightControlConfig::GetOrientation(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const
 {
-    const OrientationLock lock;
+    const FlightControlConfigLock lock;
     memcpy(orientation, m_orientation, sizeof(m_orientation));
 }
 
 bool FlightControlConfig::CopySavedOrientationIfChanged(float (&orientation)[FC_ORIENTATION_VALUE_COUNT]) const
 {
-    const OrientationLock lock;
+    const FlightControlConfigLock lock;
     if (memcmp(orientation, m_savedOrientation, sizeof(m_savedOrientation)) == 0)
     {
         return false;
@@ -639,13 +643,13 @@ bool FlightControlConfig::CopySavedOrientationIfChanged(float (&orientation)[FC_
 
 void FlightControlConfig::PublishSavedOrientation(const float (&orientation)[FC_ORIENTATION_VALUE_COUNT])
 {
-    const OrientationLock lock;
+    const FlightControlConfigLock lock;
     memcpy(m_savedOrientation, orientation, sizeof(m_savedOrientation));
 }
 
 void FlightControlConfig::SetOrientation(const float *values, uint8_t count)
 {
-    const OrientationLock lock;
+    const FlightControlConfigLock lock;
     if (count >= FC_ORIENTATION_VALUE_COUNT && memcmp(m_orientation, values, sizeof(m_orientation)) != 0)
     {
         memcpy(m_orientation, values, sizeof(m_orientation));

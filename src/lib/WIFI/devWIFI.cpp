@@ -646,7 +646,8 @@ static int16_t FlightControlGainFromJson(JsonVariant value)
   return (int16_t)constrain(rounded, -32768L, 32767L);
 }
 
-static void JsonGainArrayToConfig(JsonVariant &json, const char *key, uint8_t maximumCount, void (*setter)(uint8_t, int16_t))
+template <typename Setter>
+static void JsonGainArrayToConfig(JsonVariant &json, const char *key, uint8_t maximumCount, Setter setter)
 {
   if (!json.containsKey(key))
   {
@@ -865,8 +866,15 @@ static void GetConfiguration(AsyncWebServerRequest *request)
       condition.add(range.endUs);
     }
     FlightControlRangeToJson(configJson["fc_arm_range"].to<JsonArray>(), flightControlConfig.GetArmRange());
-    FlightControlGainArrayToJson(configJson, "fc_rate_pid", flightControlConfig.GetRatePid(), FC_PID_TERM_COUNT);
-    FlightControlGainArrayToJson(configJson, "fc_rate_ff", flightControlConfig.GetRateFeedforward(), FC_RATE_FF_TERM_COUNT);
+    const auto rateTuning = flightControlConfig.GetRateTuning();
+    FlightControlGainArrayToJson(configJson, "fc_rate_pid", rateTuning.pid, FC_PID_TERM_COUNT);
+    FlightControlGainArrayToJson(configJson, "fc_rate_ff", rateTuning.feedforward, FC_RATE_FF_TERM_COUNT);
+    if (rateTuning.UsesLegacyFeedback()) {
+      configJson["fc_feedback_reversed"] = nullptr;
+    } else {
+      JsonArray reversed = configJson["fc_feedback_reversed"].to<JsonArray>();
+      for (uint8_t axis = 0; axis < FC_PID_AXES; ++axis) reversed.add(rateTuning.FeedbackReversed(axis));
+    }
     FlightControlGainArrayToJson(configJson, "fc_angle_pid", flightControlConfig.GetAnglePid(), FC_PID_TERM_COUNT);
     JsonArray angleRateLimits = configJson["fc_angle_rate_limits_dps"].to<JsonArray>();
     for (uint8_t axis = 0; axis < FC_ANGLE_RATE_LIMIT_AXIS_COUNT; ++axis)
@@ -1124,6 +1132,20 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
 {
   // Reject invalid drift changes before any configuration setters run.
   #if defined(HAS_BASIC_FLIGHT_CONTROL)
+  auto rateTuning = flightControlConfig.GetRateTuning();
+  if (!json["fc_feedback_reversed"].isNull()) {
+    const JsonArray reversed = json["fc_feedback_reversed"].as<JsonArray>();
+    if (reversed.size() != FC_PID_AXES) {
+      request->send(400, "text/plain", "Invalid feedback reversal settings"); return;
+    }
+    rateTuning.feedbackReverseMask = 0;
+    for (uint8_t axis = 0; axis < FC_PID_AXES; ++axis) {
+      if (!reversed[axis].is<bool>()) {
+        request->send(400, "text/plain", "Invalid feedback reversal settings"); return;
+      }
+      if (reversed[axis].as<bool>()) rateTuning.feedbackReverseMask |= 1U << axis;
+    }
+  }
   DriftAssistSettings nextDrift = flightControlConfig.GetDriftAssist();
   if (json.containsKey("fc_drift") && !driftSettingsFromJson(json["fc_drift"], nextDrift)) {
     request->send(400, "text/plain", "Invalid drift assistance parameters"); return;
@@ -1211,11 +1233,11 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
   #endif
 
   #if defined(HAS_BASIC_FLIGHT_CONTROL)
-  JsonGainArrayToConfig(json, "fc_rate_pid", FC_PID_TERM_COUNT, [](uint8_t index, int16_t value) {
-    flightControlConfig.SetRatePid(index, value);
+  JsonGainArrayToConfig(json, "fc_rate_pid", FC_PID_TERM_COUNT, [&](uint8_t index, int16_t value) {
+    rateTuning.pid[index] = value;
   });
-  JsonGainArrayToConfig(json, "fc_rate_ff", FC_RATE_FF_TERM_COUNT, [](uint8_t axis, int16_t value) {
-    flightControlConfig.SetRateFeedforward(axis, value);
+  JsonGainArrayToConfig(json, "fc_rate_ff", FC_RATE_FF_TERM_COUNT, [&](uint8_t axis, int16_t value) {
+    rateTuning.feedforward[axis] = value;
   });
   JsonGainArrayToConfig(json, "fc_angle_pid", FC_PID_TERM_COUNT, [](uint8_t index, int16_t value) {
     flightControlConfig.SetAnglePid(index, value);
@@ -1315,7 +1337,9 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
     }
   }
   if (json.containsKey("fc_drift")) flightControlConfig.SetDriftAssist(nextDrift);
-  if (!flightControlConfig.Commit() && (json.containsKey("fc_drift") || json.containsKey("fc_orientation"))) {
+  const bool hasRateTuning = json.containsKey("fc_rate_pid") || json.containsKey("fc_rate_ff") || !json["fc_feedback_reversed"].isNull();
+  if (!flightControlConfig.Commit(hasRateTuning ? &rateTuning : nullptr) &&
+      (hasRateTuning || json.containsKey("fc_drift") || json.containsKey("fc_orientation"))) {
     request->send(500, "text/plain", "Failed to persist flight control configuration"); return;
   }
   #endif

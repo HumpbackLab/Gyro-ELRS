@@ -7,8 +7,12 @@
 #include <stdint.h>
 #include "DriftAssist.h"
 
-constexpr uint8_t FC_PID_TERM_COUNT = 12;
-constexpr uint8_t FC_RATE_FF_TERM_COUNT = 3;
+constexpr uint8_t FC_PID_AXES = 3;
+constexpr uint8_t FC_PID_COLUMNS = 4;
+constexpr uint8_t FC_PID_TERM_COUNT = FC_PID_AXES * FC_PID_COLUMNS;
+constexpr uint8_t FC_RATE_FF_TERM_COUNT = FC_PID_AXES;
+constexpr uint8_t FC_FEEDBACK_REVERSE_MASK = (1U << FC_PID_AXES) - 1;
+constexpr uint8_t FC_LEGACY_FEEDBACK_REVERSE = 0xFF;
 constexpr uint8_t FC_ANGLE_RATE_LIMIT_AXIS_COUNT = 2;
 constexpr uint16_t FC_ANGLE_RATE_LIMIT_MIN_DPS = 1;
 constexpr uint16_t FC_ANGLE_RATE_LIMIT_MAX_DPS = 1000;
@@ -69,6 +73,19 @@ struct FlightControlPwmOutputLimits
     uint16_t maxUs;
 };
 
+struct FlightControlRateTuning
+{
+    int16_t pid[FC_PID_TERM_COUNT] = {};
+    int16_t feedforward[FC_RATE_FF_TERM_COUNT] = {};
+    uint8_t feedbackReverseMask = 0;
+
+    bool UsesLegacyFeedback() const { return feedbackReverseMask == FC_LEGACY_FEEDBACK_REVERSE; }
+    bool FeedbackReversed(uint8_t axis) const
+    {
+        return UsesLegacyFeedback() ? pid[axis * FC_PID_COLUMNS] < 0 : (feedbackReverseMask & (1U << axis)) != 0;
+    }
+};
+
 inline bool FlightControlRangeIsActive(const FlightControlChannelRange &range, uint16_t channelUs)
 {
     return range.startUs < range.endUs && channelUs >= range.startUs && channelUs < range.endUs;
@@ -78,7 +95,7 @@ class FlightControlConfig
 {
 public:
     void Load();
-    bool Commit();
+    bool Commit(const FlightControlRateTuning *newRateTuning = nullptr);
     void SetDefaults();
     const DriftAssistSettings &GetDriftAssist() const { return m_drift; }
     void SetDriftAssist(const DriftAssistSettings &settings);
@@ -86,8 +103,7 @@ public:
     bool DriftMixerCompatible() const;
     bool DriftChannelCompatible() const;
 
-    const int16_t *GetRatePid() const { return m_ratePid; }
-    const int16_t *GetRateFeedforward() const { return m_rateFeedforward; }
+    FlightControlRateTuning GetRateTuning() const;
     const int16_t *GetAnglePid() const { return m_anglePid; }
     uint16_t GetAngleRateLimitDps(uint8_t axis) const
     {
@@ -124,8 +140,6 @@ public:
     uint16_t GetPwmOutputWifiValue(uint8_t output) const { return m_pwmOutputWifiValues[output]; }
     bool IsModified() const { return m_modified; }
 
-    void SetRatePid(uint8_t index, int16_t value);
-    void SetRateFeedforward(uint8_t axis, int16_t value);
     void SetAnglePid(uint8_t index, int16_t value);
     void SetAngleRateLimitDps(uint8_t axis, int valueDps);
     void SetDtermLpfHz(int frequencyHz);
@@ -154,8 +168,7 @@ public:
 private:
     void PublishSavedOrientation(const float (&orientation)[FC_ORIENTATION_VALUE_COUNT]);
 
-    int16_t m_ratePid[FC_PID_TERM_COUNT] = {};
-    int16_t m_rateFeedforward[FC_RATE_FF_TERM_COUNT] = {};
+    FlightControlRateTuning m_savedRateTuning;
     int16_t m_anglePid[FC_PID_TERM_COUNT] = {};
     uint16_t m_angleRateLimitDps[FC_ANGLE_RATE_LIMIT_AXIS_COUNT] = {
         FC_ANGLE_RATE_LIMIT_DEFAULT_DPS,

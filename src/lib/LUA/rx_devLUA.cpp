@@ -276,7 +276,7 @@ static struct luaItem_command luaBindMode = {
 static uint8_t flightControlSensitivityLevel(uint8_t axis)
 {
   if (axis >= LUA_FC_SENSITIVITY_AXES) return 5;
-  const int16_t kp = flightControlConfig.GetRatePid()[axis * 4];
+  const int16_t kp = flightControlConfig.GetRateTuning().pid[axis * FC_PID_COLUMNS];
   if (kp == 0) return 5;
   const uint16_t magnitude = (uint16_t)abs(kp);
   uint8_t closest = 0;
@@ -298,11 +298,11 @@ static void updateFlightControlSensitivity()
 {
   const uint8_t axis = luaFlightControlRateAxis.value;
   if (axis >= LUA_FC_SENSITIVITY_AXES) return;
-  const int16_t *pid = flightControlConfig.GetRatePid();
-  const uint8_t offset = axis * 4;
+  const auto rate = flightControlConfig.GetRateTuning();
+  const uint8_t offset = axis * FC_PID_COLUMNS;
   setLuaUint8Value(&luaFlightControlSensitivity, flightControlSensitivityLevel(axis));
-  setLuaTextSelectionValue(&luaFlightControlReverseFeedback, pid[offset] < 0 ? 1 : 0);
-  setLuaTextSelectionValue(&luaFlightControlServoDebounce, pid[offset + 2] == 0 ? 1 : 0);
+  setLuaTextSelectionValue(&luaFlightControlReverseFeedback, rate.FeedbackReversed(axis) ? 1 : 0);
+  setLuaTextSelectionValue(&luaFlightControlServoDebounce, rate.pid[offset + 2] == 0 ? 1 : 0);
 }
 
 static void updateFlightControlStatus()
@@ -337,28 +337,31 @@ static void refreshFlightControlStatus()
   updateFlightControlStatus();
 }
 
+static void saveFlightControlRateTuning(const FlightControlRateTuning &rate)
+{
+  if (flightControlConfig.Commit(&rate)) devicesTriggerEvent();
+  updateFlightControlSensitivity();
+}
+
 static void applyFlightControlSensitivity(uint8_t level)
 {
   const uint8_t axis = luaFlightControlRateAxis.value;
   if (axis >= LUA_FC_SENSITIVITY_AXES) return;
 
   level = constrain(level, LUA_FC_SENSITIVITY_MIN, LUA_FC_SENSITIVITY_MAX);
-  const uint8_t offset = axis * 4;
+  const uint8_t offset = axis * FC_PID_COLUMNS;
   const uint16_t gain = LUA_FC_SENSITIVITY_GAIN_PERMILLE[level - 1];
-  const int16_t sign = luaFlightControlReverseFeedback.value ? -1 : 1;
-  flightControlConfig.SetRatePid(offset, sign * (LUA_FC_RATE_PID_BASE[0] * gain / 1000U));
-  flightControlConfig.SetRatePid(offset + 1, sign * (LUA_FC_RATE_PID_BASE[1] * gain / 1000U));
-  flightControlConfig.SetRatePid(offset + 2, luaFlightControlServoDebounce.value
-    ? 0
-    : sign * (LUA_FC_RATE_PID_BASE[2] * gain / 1000U));
-  const int32_t configuredFf = flightControlConfig.GetRateFeedforward()[axis];
-  const int16_t ffMagnitude = (int16_t)min(abs(configuredFf), 32767L);
-  flightControlConfig.SetRateFeedforward(axis, sign * ffMagnitude);
-  if (flightControlConfig.Commit())
-  {
-    updateFlightControlSensitivity();
-    devicesTriggerEvent();
+  auto rate = flightControlConfig.GetRateTuning();
+  const bool reverseGain = rate.UsesLegacyFeedback() ? luaFlightControlReverseFeedback.value != 0 : rate.pid[offset] < 0;
+  const int16_t sign = reverseGain ? -1 : 1;
+  rate.pid[offset] = sign * (LUA_FC_RATE_PID_BASE[0] * gain / 1000U);
+  rate.pid[offset + 1] = sign * (LUA_FC_RATE_PID_BASE[1] * gain / 1000U);
+  rate.pid[offset + 2] = luaFlightControlServoDebounce.value ? 0 : sign * (LUA_FC_RATE_PID_BASE[2] * gain / 1000U);
+  if (rate.UsesLegacyFeedback()) {
+    const int32_t configuredFf = rate.feedforward[axis];
+    rate.feedforward[axis] = sign * (int16_t)min(abs(configuredFf), 32767L);
   }
+  saveFlightControlRateTuning(rate);
 }
 
 static void luaparamFlightControlSensitivity(struct luaPropertiesCommon *item, uint8_t arg)
@@ -766,8 +769,17 @@ static void registerLuaParameters()
     luaFlightControlSensitivityFolder.common.id);
   registerLUAParameter(&luaFlightControlReverseFeedback, [](struct luaPropertiesCommon* item, uint8_t arg) {
     UNUSED(item);
-    setLuaTextSelectionValue(&luaFlightControlReverseFeedback, arg != 0 ? 1 : 0);
-    applyFlightControlSensitivity(luaFlightControlSensitivity.properties.u.value);
+    const uint8_t axis = luaFlightControlRateAxis.value;
+    if (axis >= LUA_FC_SENSITIVITY_AXES) return;
+    auto rate = flightControlConfig.GetRateTuning();
+    if (rate.UsesLegacyFeedback()) {
+      setLuaTextSelectionValue(&luaFlightControlReverseFeedback, arg != 0 ? 1 : 0);
+      applyFlightControlSensitivity(luaFlightControlSensitivity.properties.u.value);
+      return;
+    }
+    const uint8_t bit = 1U << axis;
+    rate.feedbackReverseMask = arg != 0 ? rate.feedbackReverseMask | bit : rate.feedbackReverseMask & ~bit;
+    saveFlightControlRateTuning(rate);
   }, luaFlightControlSensitivityFolder.common.id);
   registerLUAParameter(&luaFlightControlServoDebounce, [](struct luaPropertiesCommon* item, uint8_t arg) {
     UNUSED(item);

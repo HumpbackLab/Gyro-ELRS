@@ -22,8 +22,6 @@ static constexpr float FC_STANDARD_GRAVITY = 9.80665f;
 static constexpr float FC_ACCEL_FULL_TRUST_DEVIATION = 0.10f;
 static constexpr float FC_ACCEL_REJECT_DEVIATION = 0.35f;
 static constexpr float FC_ESTIMATOR_MAX_DT = 0.02f;
-static constexpr uint8_t FC_PID_COLUMNS = 4;
-static constexpr uint8_t FC_PID_AXES = 3;
 static constexpr float FC_MANUAL_CONTROL_RANGE = 500.0f;
 static constexpr float FC_TWO_PI = 6.28318530718f;
 static constexpr uint8_t FC_ARM_GYRO_BIAS_SAMPLE_COUNT = 100;
@@ -301,10 +299,13 @@ bool FlightControlMixer::begin()
     return _motorCount > 0;
 }
 
-FlightControlMixerOutput FlightControlMixer::mix(float throttle, float roll, float pitch, float yaw) const
+FlightControlMixerOutput FlightControlMixer::mix(float throttle, float roll, float pitch, float yaw, uint8_t reverseMask) const
 {
     FlightControlMixerOutput output = {};
     output.motorCount = _motorCount;
+    roll = reverseMask & (1U << 0) ? -roll : roll;
+    pitch = reverseMask & (1U << 1) ? -pitch : pitch;
+    yaw = reverseMask & (1U << 2) ? -yaw : yaw;
 
     for (uint8_t i = 0; i < _motorCount; i++)
     {
@@ -633,14 +634,15 @@ bool FlightControlRuntime::refreshReadyState()
 
 bool FlightControlRuntime::loadPidParameters()
 {
-    const bool rateReady = loadPidBank(_rollRatePid, _pitchRatePid, _yawRatePid, flightControlConfig.GetRatePid(), FC_PID_TERM_COUNT);
+    const FlightControlRateTuning rate = flightControlConfig.GetRateTuning();
+    const bool rateReady = loadPidBank(_rollRatePid, _pitchRatePid, _yawRatePid, rate.pid, FC_PID_TERM_COUNT);
     const bool angleReady = loadPidBank(_rollAnglePid, _pitchAnglePid, _yawAnglePid, flightControlConfig.GetAnglePid(), FC_PID_TERM_COUNT);
-    const int16_t *rateFeedforward = flightControlConfig.GetRateFeedforward();
     _rateFeedforwardGain = {
-        rateFeedforward[0] * FC_PID_CONFIG_SCALE,
-        rateFeedforward[1] * FC_PID_CONFIG_SCALE,
-        rateFeedforward[2] * FC_PID_CONFIG_SCALE,
+        rate.feedforward[0] * FC_PID_CONFIG_SCALE,
+        rate.feedforward[1] * FC_PID_CONFIG_SCALE,
+        rate.feedforward[2] * FC_PID_CONFIG_SCALE,
     };
+    _feedbackReverseMask = rate.UsesLegacyFeedback() ? 0 : rate.feedbackReverseMask;
     return rateReady && angleReady;
 }
 
@@ -820,7 +822,7 @@ void FlightControlRuntime::update(uint32_t nowUs)
         const float roll = rollAngleTarget / FC_MAX_ROLL_PITCH_DEG * FC_MANUAL_CONTROL_RANGE;
         const float pitch = pitchAngleTarget / FC_MAX_ROLL_PITCH_DEG * FC_MANUAL_CONTROL_RANGE;
         const float yaw = yawRateTarget / FC_MAX_RATE_DPS * FC_MANUAL_CONTROL_RANGE;
-        _mixerOutput = _mixer.mix(throttle, roll, pitch, yaw);
+        _mixerOutput = _mixer.mix(throttle, roll, pitch, yaw, _feedbackReverseMask);
         return;
     }
 
@@ -872,7 +874,7 @@ void FlightControlRuntime::update(uint32_t nowUs)
         }
         if (!validSwitch || !validMixer || !validChannel || !validSensor) _drift.reset();
     } else _drift.reset();
-    _mixerOutput = _mixer.mix(throttle, rollCorrection, pitchCorrection, yawCorrection);
+    _mixerOutput = _mixer.mix(throttle, rollCorrection, pitchCorrection, yawCorrection, _feedbackReverseMask);
 }
 
 bool FlightControlRuntime::getDebugSnapshot(FlightControlDebugSnapshot &snapshot) const
