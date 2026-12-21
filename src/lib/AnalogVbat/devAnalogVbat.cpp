@@ -37,6 +37,7 @@ static MedianAvgFilter<voltageAnalogStorage_t, VBAT_SMOOTH_CNT> voltageSmooth[VO
 static bool voltageSourceConnected[VOLTAGE_SOURCE_COUNT];
 static uint8_t vbatUpdateScale;
 static bool calibrationActive;
+static uint16_t vbatVoltage = 0;
 
 static const voltageSource_t voltageSources[VOLTAGE_SOURCE_COUNT] = {
     {HARDWARE_vbat, HARDWARE_vbat_offset, HARDWARE_vbat_scale, HARDWARE_vbat_atten, HARDWARE_vbat_noreading},
@@ -239,10 +240,22 @@ static int timeout()
             shouldReport = true;
     }
 
-    if (shouldReport && connectionState == connected)
-        reportVbat();
+    if (shouldReport)
+    {
+        if (sourceHasReading(0))
+        {
+            vbatVoltage = (uint16_t)(adcToMilliVolts(0, readSmoothedAdc(0)) / 100);
+        }
+        if (connectionState == connected)
+            reportVbat();
+    }
 
     return VBAT_SAMPLE_INTERVAL * vbatUpdateScale;
+}
+
+uint16_t GetVbatVoltage()
+{
+    return vbatVoltage;
 }
 
 device_t AnalogVbat_device = {

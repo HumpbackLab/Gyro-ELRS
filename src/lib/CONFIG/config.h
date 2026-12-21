@@ -234,7 +234,9 @@ typedef union {
                  stretched:1,    // expand the channel input to 500us - 2500us
                  narrow:1,       // Narrow output mode (half pulse width)
                  failsafeMode:2, // failsafe output mode (eServoOutputFailsafeMode)
-                 unused:8;       // FUTURE: When someone complains "everyone" uses inverted polarity PWM or something :/
+                 signalPolarityInverted:1, // invert logical output polarity for supported output modes
+                 mixerMode:1,    // 0=RC passthrough (ChannelData), 1=flight control mixer output
+                 unused:6;
     } val;
     uint32_t raw;
 } rx_config_pwm_t;
@@ -315,7 +317,7 @@ public:
     void SetAntennaGroup(uint8_t antennaGroup);
     void SetDefaults(bool commit);
     void SetStorageProvider(ELRS_EEPROM *eeprom);
-    void SetPwmChannel(uint8_t ch, uint16_t failsafe, uint8_t inputCh, bool inverted, uint8_t mode, uint8_t stretched);
+    void SetPwmChannel(uint8_t ch, uint16_t failsafe, uint8_t inputCh, bool inverted, uint8_t mode, uint8_t stretched, bool signalPolarityInverted = false, bool mixerMode = false);
     void SetPwmChannelRaw(uint8_t ch, uint32_t raw);
     void SetForceTlmOff(bool forceTlmOff);
     void SetRateInitialIdx(uint8_t rateInitialIdx);

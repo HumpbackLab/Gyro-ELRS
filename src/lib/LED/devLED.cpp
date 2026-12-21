@@ -1,6 +1,9 @@
 #include "targets.h"
 #include "common.h"
 #include "devLED.h"
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+#include "devWIFI.h"
+#endif
 
 #if defined(TARGET_TX)
 #include "POWERMGNT.h"
@@ -12,6 +15,8 @@ constexpr uint8_t LEDSEQ_WIFI_UPDATE[] = { 2, 3 };     // 20ms on, 30ms off
 constexpr uint8_t LEDSEQ_BINDING[] = { 10, 10, 10, 100 };   // 2x 100ms blink, 1s pause
 constexpr uint8_t LEDSEQ_MODEL_MISMATCH[] = { 10, 10, 10, 10, 10, 100 };   // 3x 100ms blink, 1s pause
 constexpr uint8_t LEDSEQ_UPDATE[] = { 20, 5, 5, 5, 5, 40 };   // 200ms on, 2x 50ms off/on, 400ms off
+// Coexistence: two short flashes followed by one long flash and a pause.
+constexpr uint8_t LEDSEQ_WIFI_COEXIST[] = { 5, 5, 5, 5, 30, 70 };
 
 static int8_t _pin = -1;
 static uint8_t _pin_inverted;
@@ -145,6 +150,13 @@ static int event()
             {
                 return flashLED(GPIO_PIN_LED_RED, GPIO_LED_RED_INVERTED, LEDSEQ_MODEL_MISMATCH, sizeof(LEDSEQ_MODEL_MISMATCH));
             }
+            #if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+            else if (isFlightControlWifiCoexist())
+            {
+                return flashLED(GPIO_PIN_LED_RED, GPIO_LED_RED_INVERTED,
+                    LEDSEQ_WIFI_COEXIST, sizeof(LEDSEQ_WIFI_COEXIST));
+            }
+            #endif
             else if (!hasRGBLeds)
             {
                 digitalWrite(GPIO_PIN_LED_RED, HIGH ^ GPIO_LED_RED_INVERTED); // turn on led

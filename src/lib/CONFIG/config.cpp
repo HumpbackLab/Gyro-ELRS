@@ -1062,6 +1062,8 @@ static void PwmConfigV9(v9_rx_config_pwm_t const * const old, rx_config_pwm_t * 
     current->val.mode = toServoOutputModeCurrent(10, old->val.mode);
     current->val.narrow = old->val.narrow;
     current->val.failsafeMode = old->val.failsafeMode;
+    current->val.signalPolarityInverted = (old->raw >> 22) & 1U;
+    current->val.mixerMode = (old->raw >> 23) & 1U;
 }
 
 void RxConfig::UpgradeEepromV9V10(uint8_t ver)
@@ -1335,7 +1337,7 @@ RxConfig::SetStorageProvider(ELRS_EEPROM *eeprom)
 }
 
 void
-RxConfig::SetPwmChannel(uint8_t ch, uint16_t failsafe, uint8_t inputCh, bool inverted, uint8_t mode, uint8_t stretched)
+RxConfig::SetPwmChannel(uint8_t ch, uint16_t failsafe, uint8_t inputCh, bool inverted, uint8_t mode, uint8_t stretched, bool signalPolarityInverted, bool mixerMode)
 {
     if (ch > PWM_MAX_CHANNELS)
         return;
@@ -1347,6 +1349,8 @@ RxConfig::SetPwmChannel(uint8_t ch, uint16_t failsafe, uint8_t inputCh, bool inv
     newConfig.val.inverted = inverted;
     newConfig.val.mode = mode;
     newConfig.val.stretched = stretched;
+    newConfig.val.signalPolarityInverted = signalPolarityInverted;
+    newConfig.val.mixerMode = mixerMode;
     if (pwm->raw == newConfig.raw)
         return;
 

@@ -9,13 +9,22 @@
 #include "rxtx_intf.h"
 
 #if defined(PLATFORM_ESP32)
+#include <driver/gpio.h>
 #include <driver/periph_ctrl.h>
+#endif
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+#include "devFlightControl.h"
+#include "FlightControlConfig.h"
+#if defined(PLATFORM_ESP32)
+#include "devWIFI.h"
+#endif
 #endif
 
 static int8_t servoPins[PWM_MAX_CHANNELS];
 static pwm_channel_t pwmChannels[PWM_MAX_CHANNELS];
 static uint16_t pwmChannelValues[PWM_MAX_CHANNELS];
 static bool initialized = false;
+uint16_t servoOutputModeToFrequency(eServoOutputMode mode);
 
 #if defined(PLATFORM_ESP32)
 static DShotRMT *dshotInstances[PWM_MAX_CHANNELS] = {nullptr};
@@ -28,6 +37,91 @@ static uint32_t lastUpdate;
 // Absolute max failsafe time if no update is received, regardless of LQ
 static constexpr uint32_t FAILSAFE_ABS_TIMEOUT_MS = 1000U;
 static constexpr uint32_t DISCONNECTED_UPDATE_MS = 10;
+
+#if defined(PLATFORM_ESP32) && defined(TARGET_RX)
+static volatile int reservedPin = -1;
+#if defined(PLATFORM_ESP32_C3)
+static constexpr uint32_t AM32_RESUME_MARKER = 0xA63220C3;
+RTC_NOINIT_ATTR static uint32_t am32ResumeMarker;
+RTC_NOINIT_ATTR static uint32_t am32ResumePin;
+static bool am32ResumeLocked = false;
+#endif
+bool servoReserveOutputPin(uint8_t pin)
+{
+    if (reservedPin != -1) return false;
+    int ch = -1;
+    for (int i = 0; i < GPIO_PIN_PWM_OUTPUTS_COUNT; ++i)
+        if (GPIO_PIN_PWM_OUTPUTS[i] == pin) ch = i;
+    if (ch < 0 || !initialized ||
+        (eServoOutputMode)config.GetPwmChannel(ch)->val.mode >= somSerial) return false;
+#if defined(PLATFORM_ESP32_C3)
+    am32ResumeMarker = AM32_RESUME_MARKER;
+    am32ResumePin = pin;
+    am32ResumeLocked = true;
+#endif
+    reservedPin = pin;
+    // Give an in-flight servo update time to finish before detaching its driver.
+    delay(2);
+    if (dshotInstances[ch]) {
+        delete dshotInstances[ch];
+        dshotInstances[ch] = nullptr;
+    } else if (pwmChannels[ch] >= 0) {
+        PWM.release(pwmChannels[ch]);
+        pwmChannels[ch] = -1;
+    }
+    gpio_reset_pin((gpio_num_t)pin);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+    return true;
+}
+
+void servoRestoreOutputPin(uint8_t pin)
+{
+    if (reservedPin != pin) return;
+    int ch = -1;
+    for (int i = 0; i < GPIO_PIN_PWM_OUTPUTS_COUNT; ++i)
+        if (GPIO_PIN_PWM_OUTPUTS[i] == pin) ch = i;
+    if (ch < 0) return;
+    gpio_reset_pin((gpio_num_t)pin);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+    const auto mode = (eServoOutputMode)config.GetPwmChannel(ch)->val.mode;
+    if (mode == somDShot || mode == somDShot3D) {
+        uint8_t rmtChannel = 0;
+        for (int i = 0; i < ch; ++i) {
+            const auto prevMode = (eServoOutputMode)config.GetPwmChannel(i)->val.mode;
+            if (prevMode == somDShot || prevMode == somDShot3D) ++rmtChannel;
+        }
+        dshotInstances[ch] = new DShotRMT((gpio_num_t)pin, (rmt_channel_t)rmtChannel);
+        dshotInstances[ch]->begin(DSHOT300, false);
+    } else {
+        const auto frequency = servoOutputModeToFrequency(mode);
+        if (frequency) pwmChannels[ch] = PWM.allocate(pin, frequency);
+    }
+    pwmChannelValues[ch] = UINT16_MAX;
+    newChannelsAvailable = false;
+    reservedPin = -1;
+}
+#endif
+
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+static bool flightControlMotorOutputEnabled()
+{
+    if (!flightControlConfig.GetArmMode())
+    {
+        return true;
+    }
+
+    const uint8_t armChannel = flightControlConfig.GetArmChannel();
+    const uint32_t rawArm = ChannelData[armChannel];
+    if (rawArm == CRSF_CHANNEL_VALUE_UNSET || rawArm > CRSF_CHANNEL_VALUE_EXT_MAX)
+    {
+        return false;
+    }
+    return FlightControlRangeIsActive(
+        flightControlConfig.GetArmRange(), CRSF_to_US(rawArm));
+}
+#endif
 
 typedef void (*servoWrite_fn)(uint8_t ch, uint16_t us);
 
@@ -104,6 +198,12 @@ static void servoWriteDshot(eServoOutputMode chMode, uint8_t ch, uint16_t us)
 
 static void servoWrite(uint8_t ch, uint16_t us)
 {
+#if defined(PLATFORM_ESP32) && defined(TARGET_RX)
+    if (servoPins[ch] == reservedPin || GPIO_PIN_PWM_OUTPUTS[ch] == reservedPin) return;
+#if defined(PLATFORM_ESP32_C3)
+    if (am32ResumeLocked && GPIO_PIN_PWM_OUTPUTS[ch] == am32ResumePin) return;
+#endif
+#endif
     const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
     const eServoOutputMode chMode = (eServoOutputMode)chConfig->val.mode;
     if (chMode == somDShot || chMode == somDShot3D)
@@ -115,17 +215,45 @@ static void servoWrite(uint8_t ch, uint16_t us)
         pwmChannelValues[ch] = us;
         if (chMode == somOnOff)
         {
-            digitalWrite(servoPins[ch], us > 1500);
+            bool high = us > 1500;
+            if (chConfig->val.signalPolarityInverted)
+            {
+                high = !high;
+            }
+            digitalWrite(servoPins[ch], high);
         }
         else if (chMode == som10KHzDuty)
         {
-            PWM.setDuty(pwmChannels[ch], constrain(us, 1000, 2000) - 1000);
+            uint16_t duty = constrain(us, 1000, 2000) - 1000;
+            if (chConfig->val.signalPolarityInverted)
+            {
+                duty = 1000U - duty;
+            }
+            PWM.setDuty(pwmChannels[ch], duty);
         }
         else
         {
-            PWM.setMicroseconds(pwmChannels[ch], us);
+            const uint16_t pulseUs = us / (chConfig->val.narrow + 1);
+            if (chConfig->val.signalPolarityInverted)
+            {
+                PWM.setMicrosecondsPolarityInverted(pwmChannels[ch], pulseUs);
+            }
+            else
+            {
+                PWM.setMicroseconds(pwmChannels[ch], pulseUs);
+            }
         }
     }
+}
+
+static uint16_t failsafePositionUs(const rx_config_pwm_t *chConfig)
+{
+    uint16_t us = chConfig->val.failsafe + US_CHANNEL_VALUE_MIN;
+    if (chConfig->val.inverted)
+    {
+        us = (2 * US_CHANNEL_VALUE_CENTER) - us;
+    }
+    return us;
 }
 
 static void servosFailsafe()
@@ -134,11 +262,9 @@ static void servosFailsafe()
     {
         const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
         if (chConfig->val.failsafeMode == PWMFAILSAFE_SET_POSITION) {
-            // Note: Failsafe values do not respect the inverted flag, failsafe values are absolute
-            uint16_t us = chConfig->val.failsafe + US_CHANNEL_VALUE_MIN;
             // Always write the failsafe position even if the servo has never been started,
             // so all the servos go to their expected position
-            servoWrite(ch, us);
+            servoWrite(ch, failsafePositionUs(chConfig));
         }
         else if (chConfig->val.failsafeMode == PWMFAILSAFE_NO_PULSES) {
             servoWrite(ch, 0);
@@ -161,11 +287,91 @@ static void servosEnterFailsafe()
     }
 }
 
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+static uint16_t mapServoOutput(uint8_t ch, uint16_t us)
+{
+    constexpr int32_t INPUT_MIN_US = 988;
+    constexpr int32_t INPUT_CENTER_US = 1500;
+    constexpr int32_t INPUT_MAX_US = 2012;
+    const FlightControlPwmOutputLimits &limits = flightControlConfig.GetPwmOutputLimits(ch);
+    const int32_t input = constrain(us, INPUT_MIN_US, INPUT_MAX_US);
+
+    if (input <= INPUT_CENTER_US)
+    {
+        return limits.minUs +
+            (input - INPUT_MIN_US) * (limits.centerUs - limits.minUs) /
+            (INPUT_CENTER_US - INPUT_MIN_US);
+    }
+    return limits.centerUs +
+        (input - INPUT_CENTER_US) * (limits.maxUs - limits.centerUs) /
+        (INPUT_MAX_US - INPUT_CENTER_US);
+}
+
+static uint16_t invertMappedServoOutput(uint8_t ch, uint16_t us)
+{
+    const FlightControlPwmOutputLimits &limits = flightControlConfig.GetPwmOutputLimits(ch);
+    const int32_t input = constrain(us, limits.minUs, limits.maxUs);
+
+    if (input <= limits.centerUs)
+    {
+        return limits.maxUs -
+            (input - limits.minUs) * (limits.maxUs - limits.centerUs) /
+            (limits.centerUs - limits.minUs);
+    }
+    return limits.centerUs -
+        (input - limits.centerUs) * (limits.centerUs - limits.minUs) /
+        (limits.maxUs - limits.centerUs);
+}
+
+static bool usesConfigurablePwmLimits(const rx_config_pwm_t *chConfig)
+{
+    const uint16_t frequency = servoOutputModeToFrequency((eServoOutputMode)chConfig->val.mode);
+    return frequency >= 50U && frequency <= 500U;
+}
+#endif
+
 static void servoCalcAllChannels(servoWrite_fn write)
 {
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+    const FlightControlMixerOutput &mixerOutput = flightControlGetMixerOutput();
+    const bool motorOutputEnabled = flightControlMotorOutputEnabled();
+#endif
     for (int ch = 0 ; ch < GPIO_PIN_PWM_OUTPUTS_COUNT ; ++ch)
     {
         const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+        // Per-channel mixer mode: use flight control mixer output
+        if (chConfig->val.mixerMode)
+        {
+            if (ch < mixerOutput.motorCount)
+            {
+                const bool isServo = flightControlConfig.GetMixerOutputServo(ch);
+                if (motorOutputEnabled || isServo)
+                {
+                    uint16_t us = mixerOutput.motorUs[ch];
+                    if (chConfig->val.inverted)
+                    {
+                        us = (2 * US_CHANNEL_VALUE_CENTER) - us;
+                    }
+                    if (usesConfigurablePwmLimits(chConfig))
+                    {
+                        us = mapServoOutput(ch, us);
+                    }
+                    write(ch, us);
+                }
+                else
+                {
+                    if (chConfig->val.failsafeMode == PWMFAILSAFE_SET_POSITION) {
+                        write(ch, failsafePositionUs(chConfig));
+                    }
+                    else if (chConfig->val.failsafeMode == PWMFAILSAFE_NO_PULSES) {
+                        write(ch, 0);
+                    }
+                }
+            }
+            continue;
+        }
+#endif
         const unsigned crsfVal = ChannelData[chConfig->val.inputChannel];
         // crsfVal might be unset if this is a switch channel, and it has not been
         // received yet. Delay initializing the servo until the channel is valid
@@ -192,6 +398,12 @@ static void servoCalcAllChannels(servoWrite_fn write)
         {
             us = (2 * US_CHANNEL_VALUE_CENTER) - us;
         }
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+        if (usesConfigurablePwmLimits(chConfig))
+        {
+            us = mapServoOutput(ch, us);
+        }
+#endif
         write(ch, us);
     } /* for each servo */
 }
@@ -213,6 +425,32 @@ void servoCurrentToFailsafeConfig()
 static void servosUpdate(unsigned long now)
 {
     PWM.feedWatchdog();
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+    const bool outputEnabled = flightControlConfig.GetPwmOutputWifiEnabled();
+    if (connectionState == wifiUpdate
+#if defined(PLATFORM_ESP32)
+        || (isFlightControlWifiCoexist() && outputEnabled)
+#endif
+    )
+    {
+        for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
+        {
+            const rx_config_pwm_t *chConfig = config.GetPwmChannel(ch);
+            if (usesConfigurablePwmLimits(chConfig))
+            {
+                uint16_t us = outputEnabled
+                    ? flightControlConfig.GetPwmOutputWifiValue(ch)
+                    : 0U;
+                if (outputEnabled && chConfig->val.inverted)
+                {
+                    us = invertMappedServoOutput(ch, us);
+                }
+                servoWrite(ch, us);
+            }
+        }
+        return;
+    }
+#endif
     if (connectionState != connected || !connectionHasModelMatch || !teamraceHasModelMatch)
     {
         servosEnterFailsafe();
@@ -222,6 +460,22 @@ static void servosUpdate(unsigned long now)
     if (newChannelsAvailable)
     {
         newChannelsAvailable = false;
+#if defined(PLATFORM_ESP32_C3) && defined(TARGET_RX)
+        if (am32ResumeLocked && connectionState == connected)
+        {
+            for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
+            {
+                if (GPIO_PIN_PWM_OUTPUTS[ch] != am32ResumePin) continue;
+                const unsigned throttle = ChannelData[config.GetPwmChannel(ch)->val.inputChannel];
+                if (throttle != CRSF_CHANNEL_VALUE_UNSET && throttle <= CRSF_CHANNEL_VALUE_EXT_MAX && CRSF_to_US(throttle) <= 1000U)
+                {
+                    am32ResumeLocked = false;
+                    am32ResumeMarker = 0;
+                }
+                break;
+            }
+        }
+#endif
         lastUpdate = now;
         servoCalcAllChannels(&servoWrite);
     }     /* if newChannelsAvailable */
@@ -229,7 +483,7 @@ static void servosUpdate(unsigned long now)
     // LQ goes to 0 (100 packets missed in a row)
     // OR last update older than FAILSAFE_ABS_TIMEOUT_MS
     // go to failsafe
-    else if (lastUpdate && ((getLq() == 0) || (now - lastUpdate > FAILSAFE_ABS_TIMEOUT_MS)))
+    else if (lastUpdate && connectionState != wifiUpdate && ((getLq() == 0) || (now - lastUpdate > FAILSAFE_ABS_TIMEOUT_MS)))
     {
         servosFailsafe();
         lastUpdate = 0;
@@ -242,6 +496,9 @@ static bool initialize()
     {
         return false;
     }
+#if defined(PLATFORM_ESP32_C3) && defined(TARGET_RX)
+    am32ResumeLocked = am32ResumeMarker == AM32_RESUME_MARKER;
+#endif
 
 #if defined(PLATFORM_ESP32)
     uint8_t rmtCH = 0;
@@ -302,6 +559,7 @@ static bool initialize()
 
 static int event()
 {
+#if !defined(HAS_BASIC_FLIGHT_CONTROL)
     if (connectionState == wifiUpdate)
     {
         servosEnterFailsafe();
@@ -329,7 +587,12 @@ static int event()
         // When disconnected, return a timeout to feed the ISR watchdog for the PWM signals
         return connectionState == disconnected ? DISCONNECTED_UPDATE_MS : DURATION_IMMEDIATELY;
     }
-    if (!initialized && connectionState == connected)
+#endif
+    if (!initialized && (connectionState == connected
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+        || connectionState == wifiUpdate
+#endif
+    ))
     {
         initialized = true;
         for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
@@ -348,6 +611,13 @@ static int event()
 #endif
         }
     }
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+    if (connectionState != connected && connectionState != wifiUpdate)
+    {
+        servosEnterFailsafe();
+        return connectionState == disconnected ? DISCONNECTED_UPDATE_MS : DURATION_IMMEDIATELY;
+    }
+#endif
     return DURATION_IMMEDIATELY;
 }
 

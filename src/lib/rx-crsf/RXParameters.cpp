@@ -9,6 +9,10 @@
 #include "helpers.h"
 #include "rxtx_intf.h"
 #include "logging.h"
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+#include "FlightControlConfig.h"
+#include "devFlightControl.h"
+#endif
 
 #define RX_HAS_SERIAL1 (GPIO_PIN_SERIAL1_TX != UNDEF_PIN || OPT_HAS_SERVO_OUTPUT)
 
@@ -117,6 +121,67 @@ static selectionParameter luaTeamracePosition = {
     STR_EMPTYSPACE
 };
 
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+static folderParameter luaFlightControlFolder = {
+    {"Flight Control", CRSF_FOLDER},
+};
+
+static folderParameter luaFlightControlSensitivityFolder = {
+    {"Sensitivity", CRSF_FOLDER},
+};
+
+static constexpr uint8_t LUA_FC_SENSITIVITY_AXES = 3;
+static constexpr uint8_t LUA_FC_SENSITIVITY_MIN = 1;
+static constexpr uint8_t LUA_FC_SENSITIVITY_MAX = 10;
+static constexpr int16_t LUA_FC_RATE_PID_BASE[] = {200, 60, 5}; // Kp, Ki, Kd at level 5
+static constexpr uint16_t LUA_FC_SENSITIVITY_GAIN_PERMILLE[] = {
+    500, 625, 750, 875, 1000, 1200, 1400, 1600, 1800, 2000,
+};
+
+static selectionParameter luaFlightControlRateAxis = {
+    {"Axis", CRSF_TEXT_SELECTION},
+    0,
+    "Roll;Pitch;Yaw",
+    STR_EMPTYSPACE
+};
+
+static int8Parameter luaFlightControlSensitivity = {
+    {"Level", CRSF_INT8},
+    {
+        {
+            5,
+            LUA_FC_SENSITIVITY_MIN,
+            LUA_FC_SENSITIVITY_MAX,
+        }
+    },
+    STR_EMPTYSPACE
+};
+
+static selectionParameter luaFlightControlReverseFeedback = {
+    {"Reverse Feedback", CRSF_TEXT_SELECTION},
+    0,
+    "Off;On",
+    STR_EMPTYSPACE
+};
+
+static selectionParameter luaFlightControlServoDebounce = {
+    {"Servo Debounce", CRSF_TEXT_SELECTION},
+    0,
+    "Off;On",
+    STR_EMPTYSPACE
+};
+
+static stringParameter luaFlightControlMode = {
+    {"Current Mode", CRSF_INFO},
+    "Unknown"
+};
+
+static stringParameter luaFlightControlArmed = {
+    {"Armed", CRSF_INFO},
+    "Unknown"
+};
+#endif
+
 //----------------------------Info-----------------------------------
 
 static stringParameter luaModelNumber = {
@@ -200,6 +265,84 @@ static commandParameter luaBindMode = {
     lcsIdle, // step
     STR_EMPTYSPACE
 };
+
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+static uint8_t flightControlSensitivityLevel(uint8_t axis)
+{
+  if (axis >= LUA_FC_SENSITIVITY_AXES) return 5;
+  const int16_t kp = flightControlConfig.GetRateTuning().pid[axis * FC_PID_COLUMNS];
+  if (kp == 0) return 5;
+  const uint16_t magnitude = (uint16_t)abs(kp);
+  uint8_t closest = 0;
+  uint32_t closestDistance = UINT32_MAX;
+  for (uint8_t index = 0; index < LUA_FC_SENSITIVITY_MAX; ++index)
+  {
+    const uint32_t expected = (uint32_t)LUA_FC_RATE_PID_BASE[0] * LUA_FC_SENSITIVITY_GAIN_PERMILLE[index] / 1000U;
+    const uint32_t distance = magnitude > expected ? magnitude - expected : expected - magnitude;
+    if (distance < closestDistance)
+    {
+      closest = index;
+      closestDistance = distance;
+    }
+  }
+  return closest + 1;
+}
+
+void RXEndpoint::updateFlightControlSensitivity()
+{
+  const uint8_t axis = luaFlightControlRateAxis.value;
+  if (axis >= LUA_FC_SENSITIVITY_AXES) return;
+  const auto rate = flightControlConfig.GetRateTuning();
+  const uint8_t offset = axis * FC_PID_COLUMNS;
+  setUint8Value(&luaFlightControlSensitivity, flightControlSensitivityLevel(axis));
+  setTextSelectionValue(&luaFlightControlReverseFeedback, rate.FeedbackReversed(axis) ? 1 : 0);
+  setTextSelectionValue(&luaFlightControlServoDebounce, rate.pid[offset + 2] == 0 ? 1 : 0);
+}
+
+void RXEndpoint::updateFlightControlStatus()
+{
+  FlightControlDebugSnapshot snapshot = {};
+  if (!flightControlGetDebugSnapshot(snapshot))
+  {
+    setStringValue(&luaFlightControlMode, "Unknown");
+    setStringValue(&luaFlightControlArmed, "Unknown");
+    return;
+  }
+
+  const char *mode = snapshot.mode == FLIGHT_CONTROL_MODE_ANGLE ? "Angle"
+    : snapshot.mode == FLIGHT_CONTROL_MODE_RATE ? "Rate" : "Manual";
+  const char *armed = snapshot.armed ? "Yes" : "No";
+  setStringValue(&luaFlightControlMode, mode);
+  setStringValue(&luaFlightControlArmed, armed);
+}
+
+void RXEndpoint::saveFlightControlRateTuning(const FlightControlRateTuning &rate)
+{
+  if (flightControlConfig.Commit(&rate)) devicesTriggerEvent(EVENT_CONFIG_MAIN_CHANGED);
+  updateFlightControlSensitivity();
+}
+
+void RXEndpoint::applyFlightControlSensitivity(uint8_t level)
+{
+  const uint8_t axis = luaFlightControlRateAxis.value;
+  if (axis >= LUA_FC_SENSITIVITY_AXES) return;
+
+  level = constrain(level, LUA_FC_SENSITIVITY_MIN, LUA_FC_SENSITIVITY_MAX);
+  const uint8_t offset = axis * FC_PID_COLUMNS;
+  const uint16_t gain = LUA_FC_SENSITIVITY_GAIN_PERMILLE[level - 1];
+  auto rate = flightControlConfig.GetRateTuning();
+  const bool reverseGain = rate.UsesLegacyFeedback() ? luaFlightControlReverseFeedback.value != 0 : rate.pid[offset] < 0;
+  const int16_t sign = reverseGain ? -1 : 1;
+  rate.pid[offset] = sign * (LUA_FC_RATE_PID_BASE[0] * gain / 1000U);
+  rate.pid[offset + 1] = sign * (LUA_FC_RATE_PID_BASE[1] * gain / 1000U);
+  rate.pid[offset + 2] = luaFlightControlServoDebounce.value ? 0 : sign * (LUA_FC_RATE_PID_BASE[2] * gain / 1000U);
+  if (rate.UsesLegacyFeedback()) {
+    const int32_t configuredFf = rate.feedforward[axis];
+    rate.feedforward[axis] = sign * (int16_t)std::min<int32_t>(abs(configuredFf), 32767);
+  }
+  saveFlightControlRateTuning(rate);
+}
+#endif
 
 static uint8_t sanitizePwmMode(uint8_t mode)
 {
@@ -578,6 +721,46 @@ void RXEndpoint::registerParameters()
     config.SetTeamracePosition(arg);
   }, luaTeamraceFolder.common.id);
 
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+  registerParameter(&luaFlightControlFolder);
+  registerParameter(&luaFlightControlMode, nullptr, luaFlightControlFolder.common.id);
+  registerParameter(&luaFlightControlArmed, nullptr, luaFlightControlFolder.common.id);
+  registerParameter(&luaFlightControlSensitivityFolder, nullptr, luaFlightControlFolder.common.id);
+  registerParameter(&luaFlightControlRateAxis, [this](propertiesCommon* item, uint8_t arg) {
+    UNUSED(item);
+    if (arg >= LUA_FC_SENSITIVITY_AXES)
+    {
+      return;
+    }
+    setTextSelectionValue(&luaFlightControlRateAxis, arg);
+    updateFlightControlSensitivity();
+  }, luaFlightControlSensitivityFolder.common.id);
+  registerParameter(&luaFlightControlSensitivity, [this](propertiesCommon* item, uint8_t arg) {
+    UNUSED(item);
+    applyFlightControlSensitivity(arg);
+  }, luaFlightControlSensitivityFolder.common.id);
+  registerParameter(&luaFlightControlReverseFeedback, [this](propertiesCommon* item, uint8_t arg) {
+    UNUSED(item);
+    const uint8_t axis = luaFlightControlRateAxis.value;
+    if (axis >= LUA_FC_SENSITIVITY_AXES) return;
+    auto rate = flightControlConfig.GetRateTuning();
+    if (rate.UsesLegacyFeedback()) {
+      setTextSelectionValue(&luaFlightControlReverseFeedback, arg != 0 ? 1 : 0);
+      applyFlightControlSensitivity(luaFlightControlSensitivity.properties.u.value);
+      return;
+    }
+    const uint8_t bit = 1U << axis;
+    rate.feedbackReverseMask = arg != 0 ? rate.feedbackReverseMask | bit : rate.feedbackReverseMask & ~bit;
+    saveFlightControlRateTuning(rate);
+  }, luaFlightControlSensitivityFolder.common.id);
+  registerParameter(&luaFlightControlServoDebounce, [this](propertiesCommon* item, uint8_t arg) {
+    UNUSED(item);
+    setTextSelectionValue(&luaFlightControlServoDebounce, arg != 0 ? 1 : 0);
+    applyFlightControlSensitivity(luaFlightControlSensitivity.properties.u.value);
+  }, luaFlightControlSensitivityFolder.common.id);
+  updateFlightControlSensitivity();
+#endif
+
   if (OPT_HAS_SERVO_OUTPUT)
   {
     luaparamMappingChannelOut(&luaMappingOutputMode.common, luaMappingChannelOut.properties.u.value);
@@ -648,6 +831,11 @@ void RXEndpoint::updateParameters()
   // Teamrace
   setTextSelectionValue(&luaTeamraceChannel, config.GetTeamraceChannel() - AUX2);
   setTextSelectionValue(&luaTeamracePosition, config.GetTeamracePosition());
+
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+  updateFlightControlStatus();
+  updateFlightControlSensitivity();
+#endif
 
   if (OPT_HAS_SERVO_OUTPUT)
   {

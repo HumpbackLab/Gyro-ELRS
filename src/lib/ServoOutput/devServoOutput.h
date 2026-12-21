@@ -14,5 +14,10 @@ extern device_t ServoOut_device;
 void servoNewChannelsAvailable();
 // Copy the current output values to the config's failsafe values
 void servoCurrentToFailsafeConfig();
+#if defined(PLATFORM_ESP32) && defined(TARGET_RX)
+// Reserve an output pin for a peripheral such as the AM32 single-wire bus.
+bool servoReserveOutputPin(uint8_t pin);
+void servoRestoreOutputPin(uint8_t pin);
+#endif
 
 #endif

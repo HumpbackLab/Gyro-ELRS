@@ -128,6 +128,7 @@ typedef enum {
     HARDWARE_pwm_outputs,
     HARDWARE_pwm_outputs_count,
     HARDWARE_pwm_out_only,
+    HARDWARE_ESC,
 
     // VBAT
     HARDWARE_vbat,

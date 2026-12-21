@@ -34,6 +34,8 @@
 #include "devLED.h"
 #include "devRXLUA.h"
 #include "devServoOutput.h"
+#include "devFlightControl.h"
+#include "devGyro.h"
 #include "devWIFI.h"
 #include "RXEndpoint.h"
 #include "RXOTAConnector.h"
@@ -86,6 +88,12 @@ device_affinity_t ui_devices[] = {
   {&Button_device, 0},
   {&AnalogVbat_device, 0},
   {&ServoOut_device, 1},
+#ifdef HAS_GYRO
+  {&Gyro_device, 0},
+#endif
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+  {&FlightControl_device, 1},
+#endif
   {&Baro_device, 0}, // must come after AnalogVbat_device to slow updates
 #if defined(PLATFORM_ESP32) && !defined(PLATFORM_ESP32_C3)
   {&VTxSPI_device, 0},
@@ -2149,7 +2157,7 @@ void loop()
 }
 
 #if defined(PLATFORM_ESP32_C3)
-[[noreturn]] void loop()
+void loop()
 {
     // We have to do this dodgy hack because on the C3 the Arduino main loop calls
     // a yield function (vTaskDelay) every 2 seconds, which causes us to lose connection!

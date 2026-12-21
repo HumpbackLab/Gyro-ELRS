@@ -1,4 +1,9 @@
 #include "device.h"
+#include "devWIFI.h"
+
+#if !defined(EXTERNAL_CONFIGURATOR_ONLY)
+#define WIFI_ENABLE_MDNS
+#endif
 
 #include "deferred.h"
 
@@ -9,19 +14,24 @@
 #if defined(PLATFORM_ESP32)
 #include <esp_wifi.h>
 #include <WiFi.h>
+#if defined(WIFI_ENABLE_MDNS)
 #include <ESPmDNS.h>
+#endif
 #include <Update.h>
 #include <esp_partition.h>
 #include <esp_ota_ops.h>
 #include <soc/uart_pins.h>
 #else
 #include <ESP8266WiFi.h>
+#if defined(WIFI_ENABLE_MDNS)
 #include <ESP8266mDNS.h>
+#endif
 #define wifi_mode_t WiFiMode_t
 #endif
 #include <DNSServer.h>
 
 #include <set>
+#include <atomic>
 #include <StreamString.h>
 
 #include <ESPAsyncWebServer.h>
@@ -38,12 +48,26 @@
 #include "devAnalogVbat.h"
 #if defined(TARGET_RX)
 #include "VbatCalibration.h"
+#include "devGyro.h"
+#include "devServoOutput.h"
+#endif
+#if defined(PLATFORM_ESP32_C3) && defined(TARGET_RX)
+#include "am32_bootloader.h"
+#include <driver/gpio.h>
+#include <driver/uart.h>
+#endif
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+#include "FlightControlConfig.h"
+#include "DriftAssistJson.h"
+#include "devFlightControl.h"
 #endif
 #if defined(TARGET_RX) && defined(PLATFORM_ESP32)
 #include "devVTXSPI.h"
 #endif
 
+#if !defined(EXTERNAL_CONFIGURATOR_ONLY)
 #include "WebContent.h"
+#endif
 
 #include "config.h"
 
@@ -61,6 +85,121 @@ static char station_ssid[33];
 static char station_password[65];
 
 static bool wifiStarted = false;
+#if defined(PLATFORM_ESP32_C3) && defined(TARGET_RX)
+static SingleWireSerial am32Wire;
+static Am32Bootloader am32(am32Wire);
+static bool am32Reserved = false;
+static int am32ActivePin = -1;
+static bool am32Writable = false;
+static std::atomic<bool> am32Busy{false};
+
+static bool am32Available()
+{
+  const int pin = hardware_pin(HARDWARE_ESC);
+  if (pin < 0 || pin > 21) return false;
+  for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
+    if (GPIO_PIN_PWM_OUTPUTS[ch] == pin) return true;
+  return false;
+}
+
+static String am32Hex(const uint8_t *bytes, size_t count)
+{
+  static const char digits[] = "0123456789ABCDEF";
+  String result;
+  result.reserve(count * 2);
+  for (size_t i = 0; i < count; ++i) {
+    result += digits[bytes[i] >> 4];
+    result += digits[bytes[i] & 15];
+  }
+  return result;
+}
+
+static void am32Reply(AsyncWebServerRequest *request, bool ok, const String &message,
+                      const uint8_t *data = nullptr, const uint8_t *name = nullptr)
+{
+  AsyncJsonResponse *response = new AsyncJsonResponse();
+  JsonObject json = response->getRoot();
+  json["ok"] = ok;
+  json["message"] = message;
+  json["connected"] = am32.connected;
+  json["writable"] = am32Writable;
+  json["pin"] = am32Reserved ? am32ActivePin : hardware_pin(HARDWARE_ESC);
+  if (data) json["data"] = am32Hex(data, 192);
+  if (name) json["name"] = am32Hex(name, 32);
+  if (am32.connected) {
+    json["device"] = am32Hex(am32.deviceInfo, 9);
+    json["protocol"] = am32.protocolVersion;
+  }
+  response->setCode(ok ? 200 : 409);
+  response->setLength();
+  request->send(response);
+}
+
+static void am32Action(AsyncWebServerRequest *request, JsonVariant &json)
+{
+  if (!am32Available()) { request->send(404); return; }
+  if (am32Busy.exchange(true)) { request->send(423, "text/plain", "AM32 is busy"); return; }
+  const String action = json["action"] | "";
+  if (action == "connect") {
+    am32Writable = false;
+    if (!am32Reserved) {
+      const int pin = hardware_pin(HARDWARE_ESC);
+      if (config.GetSerial1Protocol() != PROTOCOL_SERIAL1_OFF || !servoReserveOutputPin(pin)) {
+        am32Reply(request, false, "ESC output pin or UART1 is unavailable");
+        am32Busy = false;
+        return;
+      }
+      am32ActivePin = pin;
+      am32Reserved = true;
+      am32Wire.begin(pin, 19200);
+      delay(3000);
+    }
+    if (!am32.connect()) {
+      am32Reply(request, false, am32.lastError);
+    } else {
+      am32Reply(request, true, "AM32 connected");
+    }
+  } else if (action == "read" && am32.connected) {
+    uint8_t name[32], data[192];
+    bool ok = am32.readSettings(name, data);
+    am32Writable = ok;
+    am32Reply(request, ok, ok ? "192 bytes read" : am32.lastError, ok ? data : nullptr, ok ? name : nullptr);
+  } else if (action == "save" && am32.connected && am32Writable) {
+    const String input = json["data"] | "";
+    uint8_t data[192], check[192], name[32];
+    bool valid = input.length() == 384;
+    for (int i = 0; valid && i < 192; ++i) {
+      char pair[3] = {input[2*i], input[2*i+1], 0};
+      if (!isxdigit(pair[0]) || !isxdigit(pair[1])) valid = false;
+      else data[i] = (uint8_t)strtoul(pair, nullptr, 16);
+    }
+    if (!valid) am32Reply(request, false, "Expected exactly 192 bytes of hexadecimal settings");
+    else {
+      bool ok = am32.writeEeprom(data, sizeof(data)) && am32.readSettings(name, check);
+      if (ok) ok = memcmp(data, check, sizeof(data)) == 0;
+      if (!ok) am32Writable = false;
+      am32Reply(request, ok, ok ? "Saved and verified 192 bytes" : "Write or read-back verification failed: " + am32.lastError,
+                ok ? check : nullptr, ok ? name : nullptr);
+    }
+  } else if (action == "exit" && am32Reserved) {
+    am32Writable = false;
+    am32.runApplication();
+    uart_driver_delete(UART_NUM_1);
+    servoRestoreOutputPin(am32ActivePin);
+    am32Reserved = false;
+    am32ActivePin = -1;
+    am32Reply(request, true, "Configuration ended; ESC output waits for a new link and zero throttle");
+  } else am32Reply(request, false, "Operation unavailable in current state");
+  am32Busy = false;
+}
+
+static void am32Status(AsyncWebServerRequest *request)
+{
+  if (!am32Available()) { request->send(404); return; }
+  am32Reply(request, true, am32Reserved ? "ESC output reserved for AM32" : "Ready");
+}
+#endif
+static bool flightControlWifiCoexist = false;
 bool webserverPreventAutoStart = false;
 
 static wl_status_t laststatus = WL_IDLE_STATUS;
@@ -93,8 +232,179 @@ static String target_found;
 static bool target_complete = false;
 static bool force_update = false;
 static uint32_t totalSize;
+static size_t uploadExpectedSize = 0;
+static bool uploadFinalChunkSeen = false;
+static bool uploadAwaitingForce = false;
+static String uploadRejectReason;
+static String uploadedProductName;
+static AsyncWebServerRequest *activeUploadRequest = nullptr;
+static std::set<AsyncWebServerRequest *> rejectedConcurrentUploads;
+static uint8_t uploadedImageHeader[24] = {};
+static size_t uploadedImageHeaderBytes = 0;
 
 static const char VERSION[] = {LATEST_VERSION, 0};
+
+static bool IsLowerHexDigest(const String &digest, size_t expectedLength)
+{
+  if (digest.length() != expectedLength)
+  {
+    return false;
+  }
+  for (size_t i = 0; i < digest.length(); ++i)
+  {
+    const char value = digest[i];
+    if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F')))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool ParseUploadSize(const String &value, size_t &parsed)
+{
+  if (value.length() == 0)
+  {
+    return false;
+  }
+  uint64_t result = 0;
+  for (size_t i = 0; i < value.length(); ++i)
+  {
+    if (value[i] < '0' || value[i] > '9')
+    {
+      return false;
+    }
+    result = result * 10U + (uint8_t)(value[i] - '0');
+    if (result > SIZE_MAX)
+    {
+      return false;
+    }
+  }
+  parsed = (size_t)result;
+  return parsed > 0;
+}
+
+static void SetUploadRejectReason(const String &reason)
+{
+  if (uploadRejectReason.length() == 0)
+  {
+    uploadRejectReason = reason;
+  }
+}
+
+static void SendUploadJson(AsyncWebServerRequest *request, const char *status, const String &message)
+{
+  JsonDocument doc;
+  doc["status"] = status;
+  doc["msg"] = message;
+  String body;
+  serializeJson(doc, body);
+  AsyncWebServerResponse *response = request->beginResponse(200, "application/json", body);
+  response->addHeader("Connection", "close");
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
+}
+
+#if defined(PLATFORM_ESP32)
+static bool ValidateUploadedUnifiedConfiguration(String &reason)
+{
+  if (uploadedImageHeaderBytes < sizeof(uploadedImageHeader) || uploadedImageHeader[0] != 0xE9)
+  {
+    reason = "Firmware image header is missing or invalid.";
+    return false;
+  }
+
+  const uint8_t segmentCount = uploadedImageHeader[1];
+  if (segmentCount == 0 || segmentCount > 16)
+  {
+    reason = "Firmware image has an invalid ESP segment count.";
+    return false;
+  }
+
+  const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
+  if (!partition)
+  {
+    reason = "No inactive OTA partition is available for validation.";
+    return false;
+  }
+
+  uint32_t position = sizeof(uploadedImageHeader);
+  for (uint8_t segment = 0; segment < segmentCount; ++segment)
+  {
+    uint8_t segmentHeader[8];
+    if ((uint64_t)position + sizeof(segmentHeader) > uploadExpectedSize ||
+        esp_partition_read(partition, position, segmentHeader, sizeof(segmentHeader)) != ESP_OK)
+    {
+      reason = "Firmware segment table is truncated or unreadable.";
+      return false;
+    }
+    const uint32_t segmentSize =
+      (uint32_t)segmentHeader[4] |
+      ((uint32_t)segmentHeader[5] << 8) |
+      ((uint32_t)segmentHeader[6] << 16) |
+      ((uint32_t)segmentHeader[7] << 24);
+    const uint64_t nextPosition = (uint64_t)position + sizeof(segmentHeader) + segmentSize;
+    if (nextPosition > uploadExpectedSize || nextPosition > UINT32_MAX)
+    {
+      reason = "Firmware segment data is truncated or has an invalid size.";
+      return false;
+    }
+    position = (uint32_t)nextPosition;
+  }
+
+  // Match python/UnifiedConfiguration.py: align past the checksum byte, then
+  // skip the 32-byte ESP image validation hash.
+  const uint32_t firmwareEnd = ((position + 16U) & ~15U) + 32U;
+  static constexpr size_t PRODUCT_SIZE = 128;
+  static constexpr size_t DEVICE_SIZE = 16;
+  static constexpr size_t OPTIONS_SIZE = 512;
+  static constexpr size_t HARDWARE_SIZE = 2048;
+  static constexpr size_t HARDWARE_OFFSET = PRODUCT_SIZE + DEVICE_SIZE + OPTIONS_SIZE;
+  static constexpr size_t UNIFIED_CONFIG_SIZE = HARDWARE_OFFSET + HARDWARE_SIZE;
+  if ((uint64_t)firmwareEnd + UNIFIED_CONFIG_SIZE > uploadExpectedSize)
+  {
+    reason = "Unified firmware hardware configuration is missing or truncated.";
+    return false;
+  }
+
+  char product[PRODUCT_SIZE + 1] = {};
+  if (esp_partition_read(partition, firmwareEnd, product, PRODUCT_SIZE) != ESP_OK)
+  {
+    reason = "Unable to read the uploaded firmware product name.";
+    return false;
+  }
+  product[PRODUCT_SIZE] = '\0';
+  uploadedProductName = product;
+  uploadedProductName.trim();
+  if (uploadedProductName.length() == 0)
+  {
+    reason = "Uploaded firmware product name is missing.";
+    return false;
+  }
+  if (uploadedProductName == "Unified" || uploadedProductName == "Unified RX" ||
+      uploadedProductName == "Unified TX")
+  {
+    return true;
+  }
+
+  char hardware[HARDWARE_SIZE + 1];
+  if (esp_partition_read(partition, firmwareEnd + HARDWARE_OFFSET, hardware, HARDWARE_SIZE) != ESP_OK)
+  {
+    reason = "Unable to read the uploaded firmware hardware configuration.";
+    return false;
+  }
+  hardware[HARDWARE_SIZE] = '\0';
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, hardware);
+  if (error || !doc.is<JsonObject>() || doc.as<JsonObject>().size() == 0)
+  {
+    reason = String("Uploaded hardware configuration is invalid: ") +
+      (error ? error.c_str() : "empty JSON object");
+    return false;
+  }
+  return true;
+}
+#endif
 
 void setWifiUpdateMode()
 {
@@ -141,6 +451,7 @@ static bool captivePortal(AsyncWebServerRequest *request)
   return false;
 }
 
+#if !defined(EXTERNAL_CONFIGURATOR_ONLY)
 static void WebUpdateSendContent(AsyncWebServerRequest *request)
 {
   for (size_t i=0 ; i<WEB_ASSETS_COUNT ; i++) {
@@ -153,6 +464,7 @@ static void WebUpdateSendContent(AsyncWebServerRequest *request)
   }
   request->send(404, "text/plain", "File not found");
 }
+#endif
 
 static void WebUpdateHandleRoot(AsyncWebServerRequest *request)
 {
@@ -160,6 +472,9 @@ static void WebUpdateHandleRoot(AsyncWebServerRequest *request)
   { // If captive portal redirect instead of displaying the page.
     return;
   }
+#if defined(EXTERNAL_CONFIGURATOR_ONLY)
+  request->send(200, "text/plain", "Configure this device with Gyro ELRS Configurator at http://10.0.0.1");
+#else
   force_update = request->hasArg("force");
   if (connectionState == hardwareUndefined)
   {
@@ -169,6 +484,7 @@ static void WebUpdateHandleRoot(AsyncWebServerRequest *request)
   {
     request->redirect("/index.html");
   }
+#endif
 }
 
 static void putFile(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
@@ -203,10 +519,18 @@ static void getFile(AsyncWebServerRequest *request)
 
 static void HandleReboot(AsyncWebServerRequest *request)
 {
-  AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "Kill -9, no more CPU time!");
+  #if defined(TARGET_RX)
+  // A configurator-requested restart is not a power cycle. Do not let repeated
+  // maintenance restarts contribute to the three-power-cycle binding gesture.
+  config.SetPowerOnCounter(0);
+  config.Commit();
+  #endif
+
+  AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "{\"status\":\"ok\",\"rebooting\":true}");
   response->addHeader("Connection", "close");
   request->send(response);
-  scheduleRebootTime(200);
+  // Give the asynchronous server enough time to flush the response.
+  scheduleRebootTime(500);
 }
 
 static void HandleReset(AsyncWebServerRequest *request)
@@ -228,6 +552,11 @@ static void HandleReset(AsyncWebServerRequest *request)
   if (request->hasArg("model") || request->hasArg("config")) {
     config.SetDefaults(true);
   }
+  #if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+  if (request->hasArg("config")) {
+    LittleFS.remove("/fc.json");
+  }
+  #endif
   AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "Reset complete, rebooting...");
   response->addHeader("Connection", "close");
   request->send(response);
@@ -367,6 +696,134 @@ static void SampleVoltageSources(AsyncWebServerRequest *request, JsonVariant &js
 }
 #endif
 
+#if defined(TARGET_RX) && defined(HAS_BASIC_FLIGHT_CONTROL)
+static void FlightControlGainArrayToJson(JsonObject &json, const char *key, const int16_t *values, uint8_t count)
+{
+  JsonArray array = json[key].to<JsonArray>();
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    array.add(values[i] * 0.01f);
+  }
+}
+
+static int16_t FlightControlGainFromJson(JsonVariant value)
+{
+  const float scaled = value.as<float>() * 100.0f;
+  const long rounded = (long)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+  return (int16_t)constrain(rounded, -32768L, 32767L);
+}
+
+template <typename Setter>
+static void JsonGainArrayToConfig(JsonVariant &json, const char *key, uint8_t maximumCount, Setter setter)
+{
+  if (!json[key].is<JsonVariant>())
+  {
+    return;
+  }
+
+  JsonArray array = json[key].as<JsonArray>();
+  const size_t count = min(array.size(), (size_t)maximumCount);
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    setter(i, FlightControlGainFromJson(array[i]));
+  }
+}
+
+static void FlightControlFloatArrayToJson(JsonObject &json, const char *key, const float *values, uint8_t count)
+{
+  JsonArray array = json[key].to<JsonArray>();
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    array.add(values[i]);
+  }
+}
+
+static void FlightControlRangeToJson(JsonArray array, const FlightControlChannelRange &range)
+{
+  array.add(range.startUs);
+  array.add(range.endUs);
+}
+
+static bool JsonFlightControlRange(JsonVariant value, uint16_t &startUs, uint16_t &endUs)
+{
+  JsonArray range = value.as<JsonArray>();
+  if (range.size() < 2)
+  {
+    return false;
+  }
+  startUs = range[0].as<uint16_t>();
+  endUs = range[1].as<uint16_t>();
+  return true;
+}
+
+static void JsonFlightControlMixerToConfig(JsonVariant &json)
+{
+  if (!json["fc_mixer"].is<JsonVariant>())
+  {
+    return;
+  }
+
+  JsonArray array = json["fc_mixer"].as<JsonArray>();
+  uint8_t count = min(array.size(), (size_t)FC_MIXER_VALUE_COUNT);
+  count -= count % FC_MIXER_COLUMNS;
+
+  float mixer[FC_MIXER_VALUE_COUNT] = {};
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    mixer[i] = array[i].as<float>();
+  }
+  flightControlConfig.SetMixer(mixer, count);
+}
+
+static void JsonFlightControlMixerServosToConfig(JsonVariant &json)
+{
+  if (!json["fc_mixer_servos"].is<JsonVariant>())
+  {
+    return;
+  }
+
+  JsonArray array = json["fc_mixer_servos"].as<JsonArray>();
+  const uint8_t outputCount = flightControlConfig.GetMixerCount() / FC_MIXER_COLUMNS;
+  for (uint8_t output = 0; output < outputCount; ++output)
+  {
+    flightControlConfig.SetMixerOutputServo(output,
+      output < array.size() ? array[output].as<bool>() : false);
+  }
+}
+
+static void JsonFlightControlOrientationToConfig(JsonVariant &json)
+{
+  if (!json["fc_orientation"].is<JsonVariant>())
+  {
+    return;
+  }
+
+  JsonArray array = json["fc_orientation"].as<JsonArray>();
+  if (array.size() < FC_ORIENTATION_VALUE_COUNT)
+  {
+    return;
+  }
+
+  float orientation[FC_ORIENTATION_VALUE_COUNT] = {};
+  for (uint8_t i = 0; i < FC_ORIENTATION_VALUE_COUNT; ++i)
+  {
+    orientation[i] = array[i].as<float>();
+  }
+  flightControlConfig.SetOrientation(orientation, FC_ORIENTATION_VALUE_COUNT);
+}
+
+static void JsonFlightControlImuVectorToConfig(JsonVariant &json, const char *key,
+  void (FlightControlConfig::*setter)(const float *, uint8_t))
+{
+  if (!json[key].is<JsonVariant>()) return;
+  JsonArray array = json[key].as<JsonArray>();
+  if (array.size() < FC_IMU_AXIS_COUNT) return;
+  float values[FC_IMU_AXIS_COUNT];
+  for (uint8_t axis = 0; axis < FC_IMU_AXIS_COUNT; ++axis) values[axis] = array[axis].as<float>();
+  (flightControlConfig.*setter)(values, FC_IMU_AXIS_COUNT);
+}
+#endif
+
 static void GetConfiguration(AsyncWebServerRequest *request)
 {
   const bool exportMode = request->hasArg("export");
@@ -460,6 +917,78 @@ static void GetConfiguration(AsyncWebServerRequest *request)
     cfg["modelid"] = config.GetModelId();
     cfg["force-tlm"] = config.GetForceTlmOff();
     cfg["vbind"] = config.GetBindStorage();
+    #if defined(HAS_BASIC_FLIGHT_CONTROL)
+    cfg["fc_arm_enabled"] = flightControlConfig.GetArmMode();
+    cfg["fc_arm_channel"] = flightControlConfig.GetArmChannel() + 1;
+    JsonObject configJson = cfg;
+    driftSettingsToJson(configJson["fc_drift"].to<JsonObject>(), flightControlConfig.GetDriftAssist());
+    JsonObject modeConditions = configJson["fc_mode_conditions"].to<JsonObject>();
+    const char *modeKeys[] = {nullptr, "rate", "angle"};
+    for (uint8_t mode = FLIGHT_CONTROL_MODE_RATE; mode < FLIGHT_CONTROL_MODE_COUNT; ++mode)
+    {
+      if (!flightControlConfig.GetModeEnabled((FlightControlMode)mode))
+      {
+        continue;
+      }
+      JsonArray condition = modeConditions[modeKeys[mode]].to<JsonArray>();
+      condition.add(flightControlConfig.GetModeChannel((FlightControlMode)mode) + 1);
+      const FlightControlChannelRange &range = flightControlConfig.GetModeRange((FlightControlMode)mode);
+      condition.add(range.startUs);
+      condition.add(range.endUs);
+    }
+    JsonObject wifiConditions = configJson["fc_wifi_conditions"].to<JsonObject>();
+    if (flightControlConfig.GetWifiCoexistEnabled())
+    {
+      JsonArray condition = wifiConditions["coexist"].to<JsonArray>();
+      condition.add(flightControlConfig.GetWifiCoexistChannel() + 1);
+      const FlightControlChannelRange &range = flightControlConfig.GetWifiCoexistRange();
+      condition.add(range.startUs);
+      condition.add(range.endUs);
+    }
+    FlightControlRangeToJson(configJson["fc_arm_range"].to<JsonArray>(), flightControlConfig.GetArmRange());
+    const auto rateTuning = flightControlConfig.GetRateTuning();
+    FlightControlGainArrayToJson(configJson, "fc_rate_pid", rateTuning.pid, FC_PID_TERM_COUNT);
+    FlightControlGainArrayToJson(configJson, "fc_rate_ff", rateTuning.feedforward, FC_RATE_FF_TERM_COUNT);
+    if (rateTuning.UsesLegacyFeedback()) {
+      configJson["fc_feedback_reversed"] = nullptr;
+    } else {
+      JsonArray reversed = configJson["fc_feedback_reversed"].to<JsonArray>();
+      for (uint8_t axis = 0; axis < FC_PID_AXES; ++axis) reversed.add(rateTuning.FeedbackReversed(axis));
+    }
+    FlightControlGainArrayToJson(configJson, "fc_angle_pid", flightControlConfig.GetAnglePid(), FC_PID_TERM_COUNT);
+    JsonArray angleRateLimits = configJson["fc_angle_rate_limits_dps"].to<JsonArray>();
+    for (uint8_t axis = 0; axis < FC_ANGLE_RATE_LIMIT_AXIS_COUNT; ++axis)
+    {
+      angleRateLimits.add(flightControlConfig.GetAngleRateLimitDps(axis));
+    }
+    configJson["fc_dterm_lpf_hz"] = flightControlConfig.GetDtermLpfHz();
+    configJson["fc_gyro_lpf_hz"] = flightControlConfig.GetGyroLpfHz();
+    configJson["fc_angle_rate_lpf_hz"] = flightControlConfig.GetAngleRateLpfHz();
+    configJson["fc_gyro_bias_mode"] = flightControlConfig.GetGyroBiasMode();
+    FlightControlFloatArrayToJson(configJson, "fc_mixer", flightControlConfig.GetMixer(), flightControlConfig.GetMixerCount());
+    configJson["fc_mixer_count"] = flightControlConfig.GetMixerCount();
+    JsonArray mixerServos = configJson["fc_mixer_servos"].to<JsonArray>();
+    for (uint8_t output = 0; output < flightControlConfig.GetMixerCount() / FC_MIXER_COLUMNS; ++output)
+    {
+      mixerServos.add(flightControlConfig.GetMixerOutputServo(output));
+    }
+    float orientation[FC_ORIENTATION_VALUE_COUNT];
+    flightControlConfig.GetOrientation(orientation);
+    FlightControlFloatArrayToJson(configJson, "fc_orientation", orientation, FC_ORIENTATION_VALUE_COUNT);
+    FlightControlFloatArrayToJson(configJson, "fc_gyro_bias", flightControlConfig.GetGyroBias(), FC_IMU_AXIS_COUNT);
+    FlightControlFloatArrayToJson(configJson, "fc_accel_bias", flightControlConfig.GetAccelBias(), FC_IMU_AXIS_COUNT);
+    FlightControlFloatArrayToJson(configJson, "fc_accel_scale", flightControlConfig.GetAccelScale(), FC_IMU_AXIS_COUNT);
+    configJson["fc_pwm_output_wifi_enabled"] = flightControlConfig.GetPwmOutputWifiEnabled();
+    for (int ch = 0; ch < GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
+    {
+      const FlightControlPwmOutputLimits &limits = flightControlConfig.GetPwmOutputLimits(ch);
+      JsonArray outputLimits = configJson["fc_pwm_output_limits"][ch].to<JsonArray>();
+      outputLimits.add(limits.minUs);
+      outputLimits.add(limits.centerUs);
+      outputLimits.add(limits.maxUs);
+      configJson["fc_pwm_output_wifi_values"][ch] = flightControlConfig.GetPwmOutputWifiValue(ch);
+    }
+    #endif
     for (int ch=0; ch<GPIO_PIN_PWM_OUTPUTS_COUNT; ++ch)
     {
       const auto channel = cfg["pwm"][ch].to<JsonObject>();
@@ -508,6 +1037,15 @@ static void GetConfiguration(AsyncWebServerRequest *request)
 #if defined(TARGET_RX)
     settings["module-type"] = "RX";
     settings["voltage_source_count"] = getDefinedVoltageSourceCount();
+#if defined(HAS_GYRO)
+    settings["has-gyro"] = GyroIsInitialized();
+    settings["gyro-msg"] = GyroGetDiagMsg();
+#endif
+    if (hardware_pin(HARDWARE_vbat) != UNDEF_PIN)
+    {
+      settings["has-vbat"] = true;
+      settings["vbat-voltage"] = GetVbatVoltage();
+    }
 #endif
 #if defined(RADIO_SX128X)
     settings["radio-type"] = "SX128X";
@@ -529,6 +1067,125 @@ static void GetConfiguration(AsyncWebServerRequest *request)
   }
 
   response->setLength();
+  request->send(response);
+}
+
+static void GetRuntimeStatus(AsyncWebServerRequest *request)
+{
+  AsyncJsonResponse *response = new AsyncJsonResponse();
+  JsonObject json = response->getRoot();
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX)
+  FlightControlDebugSnapshot driftSnapshot = {};
+  flightControlGetDebugSnapshot(driftSnapshot);
+  JsonObject drift = json["drift"].to<JsonObject>();
+  drift["enabled"] = flightControlConfig.GetDriftAssist().enabled;
+  drift["armed"] = driftSnapshot.armed;
+  drift["requested"] = driftSnapshot.driftRequested;
+  drift["reason"] = driftSnapshot.driftReason;
+  drift["target_dps"] = driftSnapshot.yawRateTarget;
+  drift["measured_dps"] = driftSnapshot.filteredGyroDps.z;
+  drift["input_percent"] = driftSnapshot.driftThrottleInput * 0.1f;
+  drift["output_percent"] = driftSnapshot.driftThrottleOutput * 0.1f;
+  drift["reduction_percent"] = driftSnapshot.driftReduction * 100.0f;
+#endif
+#if defined(HAS_GYRO)
+  JsonObject imu = json["imu"].to<JsonObject>();
+  imu["gyro-ready"] = GyroIsInitialized();
+  imu["frame"] = "sensor-raw";
+  imu["calibrated"] = false;
+  GyroSample gyroSample;
+  if (GyroGetSample(gyroSample))
+  {
+    imu["sample-ms"] = gyroSample.timestampMs;
+    imu["accel-valid"] = gyroSample.accelValid;
+
+    JsonObject accel = imu["accel-mps2"].to<JsonObject>();
+    accel["x"] = gyroSample.accelMps2.x;
+    accel["y"] = gyroSample.accelMps2.y;
+    accel["z"] = gyroSample.accelMps2.z;
+
+    JsonObject gyro = imu["gyro-dps"].to<JsonObject>();
+    gyro["x"] = gyroSample.gyroDps.x;
+    gyro["y"] = gyroSample.gyroDps.y;
+    gyro["z"] = gyroSample.gyroDps.z;
+
+    #if defined(HAS_BASIC_FLIGHT_CONTROL)
+    const float rawAccel[FC_IMU_AXIS_COUNT] = {
+      gyroSample.accelMps2.x, gyroSample.accelMps2.y, gyroSample.accelMps2.z};
+    const float rawGyro[FC_IMU_AXIS_COUNT] = {
+      gyroSample.gyroDps.x, gyroSample.gyroDps.y, gyroSample.gyroDps.z};
+    float transformedAccel[FC_IMU_AXIS_COUNT] = {};
+    float transformedGyro[FC_IMU_AXIS_COUNT] = {};
+    float orientation[FC_ORIENTATION_VALUE_COUNT];
+    flightControlConfig.GetOrientation(orientation);
+    for (uint8_t row = 0; row < FC_IMU_AXIS_COUNT; ++row)
+    {
+      for (uint8_t column = 0; column < FC_IMU_AXIS_COUNT; ++column)
+      {
+        const float coefficient = orientation[row * FC_IMU_AXIS_COUNT + column];
+        transformedAccel[row] += coefficient * rawAccel[column];
+        transformedGyro[row] += coefficient * rawGyro[column];
+      }
+    }
+    JsonObject tfAccel = imu["tf-accel-mps2"].to<JsonObject>();
+    tfAccel["x"] = transformedAccel[0];
+    tfAccel["y"] = transformedAccel[1];
+    tfAccel["z"] = transformedAccel[2];
+    JsonObject tfGyro = imu["tf-gyro-dps"].to<JsonObject>();
+    tfGyro["x"] = transformedGyro[0];
+    tfGyro["y"] = transformedGyro[1];
+    tfGyro["z"] = transformedGyro[2];
+    imu["tf-frame"] = "aircraft";
+    imu["tf-calibrated"] = false;
+    #endif
+  }
+  else
+  {
+    imu["accel-valid"] = false;
+  }
+#endif
+  response->setLength();
+  request->send(response);
+}
+
+static void WebUpdateGetTarget(AsyncWebServerRequest *request)
+{
+  JsonDocument json;
+  json["target"] = &target_name[4];
+  json["version"] = String(VERSION) + " (" + commit + ")";
+  json["product_name"] = product_name;
+  json["lua_name"] = device_name;
+  json["reg_domain"] = FHSSgetRegulatoryDomain();
+#if defined(TARGET_TX)
+  json["module-type"] = "TX";
+#endif
+#if defined(TARGET_RX)
+  json["module-type"] = "RX";
+#endif
+#if defined(RADIO_SX128X)
+  json["radio-type"] = "SX1280";
+  json["has-sub-ghz"] = false;
+#elif defined(RADIO_SX127X)
+  json["radio-type"] = "SX127X";
+  json["has-sub-ghz"] = true;
+#elif defined(RADIO_LR1121)
+  json["radio-type"] = "LR1121";
+  json["has-sub-ghz"] = true;
+#endif
+#if defined(HAS_GYRO)
+  json["has-gyro"] = GyroIsInitialized();
+  json["gyro-msg"] = GyroGetDiagMsg();
+#endif
+#if defined(TARGET_RX)
+  if (hardware_pin(HARDWARE_vbat) != UNDEF_PIN)
+  {
+    json["has-vbat"] = true;
+    json["vbat-voltage"] = GetVbatVoltage();
+  }
+#endif
+
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  serializeJson(json, *response);
   request->send(response);
 }
 
@@ -646,6 +1303,77 @@ static void JsonUidToConfig(JsonVariant &json)
 }
 static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &json)
 {
+  // Reject invalid drift changes before any configuration setters run.
+  #if defined(HAS_BASIC_FLIGHT_CONTROL)
+  auto rateTuning = flightControlConfig.GetRateTuning();
+  if (!json["fc_feedback_reversed"].isNull()) {
+    const JsonArray reversed = json["fc_feedback_reversed"].as<JsonArray>();
+    if (reversed.size() != FC_PID_AXES) {
+      request->send(400, "text/plain", "Invalid feedback reversal settings"); return;
+    }
+    rateTuning.feedbackReverseMask = 0;
+    for (uint8_t axis = 0; axis < FC_PID_AXES; ++axis) {
+      if (!reversed[axis].is<bool>()) {
+        request->send(400, "text/plain", "Invalid feedback reversal settings"); return;
+      }
+      if (reversed[axis].as<bool>()) rateTuning.feedbackReverseMask |= 1U << axis;
+    }
+  }
+  DriftAssistSettings nextDrift = flightControlConfig.GetDriftAssist();
+  if (json["fc_drift"].is<JsonVariant>() && !driftSettingsFromJson(json["fc_drift"], nextDrift)) {
+    request->send(400, "text/plain", "Invalid drift assistance parameters"); return;
+  }
+  if (json["fc_drift"].is<JsonVariant>()) {
+    FlightControlDebugSnapshot snapshot = {};
+    const bool snapshotValid = flightControlGetDebugSnapshot(snapshot);
+    // Compare values rather than JSON key order.
+    const auto &old = flightControlConfig.GetDriftAssist();
+    const bool changed = old.enabled != nextDrift.enabled || old.channel != nextDrift.channel ||
+      old.startUs != nextDrift.startUs || old.endUs != nextDrift.endUs ||
+      old.thresholdDps != nextDrift.thresholdDps || old.rampDps != nextDrift.rampDps ||
+      old.maxReductionPercent != nextDrift.maxReductionPercent || old.attackMs != nextDrift.attackMs || old.recoveryMs != nextDrift.recoveryMs;
+    const uint32_t throttleRaw = ChannelData[2];
+    const bool stateValid = snapshotValid && (uint32_t)(millis() - snapshot.updateTimestampMs) <= 100U &&
+      connectionHasModelMatch && teamraceHasModelMatch &&
+      throttleRaw != CRSF_CHANNEL_VALUE_UNSET && throttleRaw <= CRSF_CHANNEL_VALUE_EXT_MAX;
+    const char *changeError = driftSettingsChangeError(changed, connectionState == connected,
+      stateValid, snapshot.armed, stateValid ? CRSF_to_US(throttleRaw) : 0U);
+    if (changeError) {
+      request->send(409, "text/plain", changeError); return;
+    }
+  }
+  if (nextDrift.enabled) {
+    float mixer[FC_MIXER_VALUE_COUNT] = {};
+    bool servos[FC_MIXER_MAX_MOTORS] = {};
+    unsigned count = flightControlConfig.GetMixerCount();
+    for (unsigned i = 0; i < count; ++i) mixer[i] = flightControlConfig.GetMixer()[i];
+    for (unsigned i = 0; i < FC_MIXER_MAX_MOTORS; ++i) servos[i] = flightControlConfig.GetMixerOutputServo(i);
+    if (json["fc_mixer"].is<JsonVariant>()) {
+      JsonArray arr = json["fc_mixer"].as<JsonArray>(); count = arr.size();
+      if (count > FC_MIXER_VALUE_COUNT || count % 4) { request->send(400, "text/plain", "Invalid car mixer"); return; }
+      for (unsigned i = 0; i < count; ++i) {
+        if (!arr[i].is<float>()) { request->send(400, "text/plain", "Invalid car mixer"); return; }
+        mixer[i] = arr[i];
+      }
+    }
+    if (json["fc_mixer_servos"].is<JsonVariant>()) {
+      JsonArray arr = json["fc_mixer_servos"].as<JsonArray>();
+      for (unsigned i = 0; i < FC_MIXER_MAX_MOTORS; ++i) servos[i] = i < arr.size() && arr[i].as<bool>();
+    }
+    const bool armEnabled = json["fc_arm_enabled"] | flightControlConfig.GetArmMode();
+    const int armChannel = json["fc_arm_channel"] | (flightControlConfig.GetArmChannel() + 1);
+    bool wifiEnabled = flightControlConfig.GetWifiCoexistEnabled();
+    int wifiChannel = flightControlConfig.GetWifiCoexistChannel() + 1;
+    if (json["fc_wifi_conditions"].is<JsonVariant>()) {
+      JsonArray range = json["fc_wifi_conditions"]["coexist"].as<JsonArray>();
+      wifiEnabled = range.size() >= 3; if (wifiEnabled) wifiChannel = range[0];
+    }
+    if (!driftMixerCompatible(mixer, servos, count) ||
+      (armEnabled && armChannel == nextDrift.channel) || (wifiEnabled && wifiChannel == nextDrift.channel)) {
+      request->send(400, "text/plain", "Drift assistance requires a car mixer and an independent switch channel"); return;
+    }
+  }
+  #endif
   uint8_t protocol = json["serial-protocol"] | 0;
   config.SetSerialProtocol((eSerialProtocol)protocol);
 
@@ -682,9 +1410,137 @@ static void UpdateConfiguration(AsyncWebServerRequest *request, JsonVariant &jso
     config.SetPwmChannelRaw(channel, pwmChannel.raw);
   }
 
+  #if defined(HAS_BASIC_FLIGHT_CONTROL)
+  JsonGainArrayToConfig(json, "fc_rate_pid", FC_PID_TERM_COUNT, [&](uint8_t index, int16_t value) {
+    rateTuning.pid[index] = value;
+  });
+  JsonGainArrayToConfig(json, "fc_rate_ff", FC_RATE_FF_TERM_COUNT, [&](uint8_t axis, int16_t value) {
+    rateTuning.feedforward[axis] = value;
+  });
+  JsonGainArrayToConfig(json, "fc_angle_pid", FC_PID_TERM_COUNT, [](uint8_t index, int16_t value) {
+    flightControlConfig.SetAnglePid(index, value);
+  });
+  if (json["fc_angle_rate_limits_dps"].is<JsonVariant>())
+  {
+    JsonArray limits = json["fc_angle_rate_limits_dps"].as<JsonArray>();
+    for (uint8_t axis = 0; axis < min(limits.size(), (size_t)FC_ANGLE_RATE_LIMIT_AXIS_COUNT); ++axis)
+    {
+      flightControlConfig.SetAngleRateLimitDps(axis, limits[axis].as<int>());
+    }
+  }
+  if (json["fc_dterm_lpf_hz"].is<JsonVariant>())
+  {
+    flightControlConfig.SetDtermLpfHz(json["fc_dterm_lpf_hz"].as<int>());
+  }
+  if (json["fc_gyro_lpf_hz"].is<JsonVariant>())
+  {
+    flightControlConfig.SetGyroLpfHz(json["fc_gyro_lpf_hz"].as<int>());
+  }
+  if (json["fc_angle_rate_lpf_hz"].is<JsonVariant>())
+  {
+    flightControlConfig.SetAngleRateLpfHz(json["fc_angle_rate_lpf_hz"].as<int>());
+  }
+  if (json["fc_gyro_bias_mode"].is<JsonVariant>())
+  {
+    flightControlConfig.SetGyroBiasMode((FlightControlGyroBiasMode)json["fc_gyro_bias_mode"].as<int>());
+  }
+  if (json["fc_mode_conditions"].is<JsonVariant>())
+  {
+    JsonObject conditions = json["fc_mode_conditions"].as<JsonObject>();
+    const char *modeKeys[] = {nullptr, "rate", "angle"};
+    for (uint8_t mode = FLIGHT_CONTROL_MODE_RATE; mode < FLIGHT_CONTROL_MODE_COUNT; ++mode)
+    {
+      JsonArray condition = conditions[modeKeys[mode]].as<JsonArray>();
+      flightControlConfig.SetModeEnabled((FlightControlMode)mode, condition.size() >= 3);
+      if (condition.size() >= 3)
+      {
+        const int channel = condition[0] | (FC_MODE_CHANNEL_DEFAULT + 1);
+        flightControlConfig.SetModeChannel((FlightControlMode)mode,
+          (uint8_t)constrain(channel - 1, FC_MODE_CHANNEL_MIN, FC_MODE_CHANNEL_MAX));
+        flightControlConfig.SetModeRange((FlightControlMode)mode,
+          condition[1].as<uint16_t>(), condition[2].as<uint16_t>());
+      }
+    }
+  }
+  if (json["fc_arm_enabled"].is<JsonVariant>())
+  {
+    flightControlConfig.SetArmMode(json["fc_arm_enabled"] | false);
+  }
+  if (json["fc_wifi_conditions"].is<JsonVariant>())
+  {
+    JsonObject conditions = json["fc_wifi_conditions"].as<JsonObject>();
+    JsonArray condition = conditions["coexist"].as<JsonArray>();
+    flightControlConfig.SetWifiCoexistEnabled(condition.size() >= 3);
+    if (condition.size() >= 3)
+    {
+      const int channel = condition[0] | (FC_WIFI_CHANNEL_DEFAULT + 1);
+      flightControlConfig.SetWifiCoexistChannel(
+        (uint8_t)constrain(channel - 1, FC_MODE_CHANNEL_MIN, FC_MODE_CHANNEL_MAX));
+      flightControlConfig.SetWifiCoexistRange(
+        condition[1].as<uint16_t>(), condition[2].as<uint16_t>());
+    }
+  }
+  if (json["fc_arm_channel"].is<JsonVariant>())
+  {
+    const int channel = json["fc_arm_channel"] | (FC_ARM_CHANNEL_DEFAULT + 1);
+    flightControlConfig.SetArmChannel((uint8_t)constrain(channel - 1, FC_MODE_CHANNEL_MIN, FC_MODE_CHANNEL_MAX));
+  }
+  if (json["fc_arm_range"].is<JsonVariant>())
+  {
+    uint16_t startUs;
+    uint16_t endUs;
+    if (JsonFlightControlRange(json["fc_arm_range"], startUs, endUs))
+    {
+      flightControlConfig.SetArmRange(startUs, endUs);
+    }
+  }
+  JsonFlightControlMixerToConfig(json);
+  JsonFlightControlMixerServosToConfig(json);
+  JsonFlightControlOrientationToConfig(json);
+  JsonFlightControlImuVectorToConfig(json, "fc_gyro_bias", &FlightControlConfig::SetGyroBias);
+  JsonFlightControlImuVectorToConfig(json, "fc_accel_bias", &FlightControlConfig::SetAccelBias);
+  JsonFlightControlImuVectorToConfig(json, "fc_accel_scale", &FlightControlConfig::SetAccelScale);
+  if (json["fc_pwm_output_wifi_enabled"].is<JsonVariant>())
+  {
+    flightControlConfig.SetPwmOutputWifiEnabled(json["fc_pwm_output_wifi_enabled"] | false);
+  }
+  JsonArray pwmOutputLimits = json["fc_pwm_output_limits"].as<JsonArray>();
+  for (uint8_t output = 0; output < min(pwmOutputLimits.size(), (size_t)FC_PWM_OUTPUT_MAX_COUNT); ++output)
+  {
+    JsonArray limits = pwmOutputLimits[output].as<JsonArray>();
+    if (limits.size() >= 3)
+    {
+      flightControlConfig.SetPwmOutputLimits(output,
+        limits[0].as<uint16_t>(), limits[1].as<uint16_t>(), limits[2].as<uint16_t>());
+    }
+  }
+  if (json["fc_drift"].is<JsonVariant>()) flightControlConfig.SetDriftAssist(nextDrift);
+  const bool hasRateTuning = json["fc_rate_pid"].is<JsonVariant>() || json["fc_rate_ff"].is<JsonVariant>() || !json["fc_feedback_reversed"].isNull();
+  if (!flightControlConfig.Commit(hasRateTuning ? &rateTuning : nullptr) &&
+      (hasRateTuning || json["fc_drift"].is<JsonVariant>() || json["fc_orientation"].is<JsonVariant>())) {
+    request->send(500, "text/plain", "Failed to persist flight control configuration"); return;
+  }
+  #endif
+
   config.Commit();
   request->send(200, "text/plain", "Configuration updated");
 }
+
+#if defined(HAS_BASIC_FLIGHT_CONTROL)
+static void UpdatePwmOutputRuntime(AsyncWebServerRequest *request, JsonVariant &json)
+{
+  if (json["enabled"].is<JsonVariant>())
+  {
+    flightControlConfig.SetPwmOutputWifiEnabled(json["enabled"] | false);
+  }
+  JsonArray values = json["values"].as<JsonArray>();
+  for (uint8_t output = 0; output < min(values.size(), (size_t)FC_PWM_OUTPUT_MAX_COUNT); ++output)
+  {
+    flightControlConfig.SetPwmOutputWifiValue(output, values[output].as<uint16_t>());
+  }
+  request->send(200, "text/plain", "PWM runtime output updated");
+}
+#endif
 #endif
 
 static void WebUpdateSendNetworks(AsyncWebServerRequest *request)
@@ -808,67 +1664,213 @@ static void corsPreflightResponse(AsyncWebServerRequest *request) {
   request->send(response);
 }
 
-static void WebUploadResponseHandler(AsyncWebServerRequest *request) {
-  if (target_seen || Update.hasError()) {
-    String msg;
-    if (!Update.hasError() && Update.end()) {
-      DBGLN("Update complete, rebooting");
-      msg = String("{\"status\": \"ok\", \"msg\": \"Update complete. ");
-      #if defined(TARGET_RX)
-        msg += "Please wait for the LED to resume blinking before disconnecting power.\"}";
-      #else
-        msg += "Please wait for a few seconds while the device reboots.\"}";
-      #endif
-      scheduleRebootTime(200);
-    } else {
-      StreamString p = StreamString();
-      if (Update.hasError()) {
-        Update.printError(p);
-      } else {
-        p.println("Not enough data uploaded!");
-      }
-      p.trim();
-      DBGLN("Failed to upload firmware: %s", p.c_str());
-      msg = String("{\"status\": \"error\", \"msg\": \"") + p + "\"}";
-    }
-    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", msg);
-    response->addHeader("Connection", "close");
-    request->send(response);
-  } else {
-    String message = String("{\"status\": \"mismatch\", \"msg\": \"<b>Current target:</b> ") + (const char *)&target_name[4] + ".<br>";
-    if (target_found.length() != 0) {
-      message += "<b>Uploaded image:</b> " + target_found + ".<br/>";
-    }
-    message += "<br/>It looks like you are flashing firmware with a different name to the current  firmware.  This sometimes happens because the hardware was flashed from the factory with an early version that has a different name. Or it may have even changed between major releases.";
-    message += "<br/><br/>Please double check you are uploading the correct target, then proceed with 'Flash Anyway'.\"}";
-    request->send(200, "application/json", message);
+static void abortActiveUpdate()
+{
+#if defined(PLATFORM_ESP32)
+  if (Update.isRunning())
+  {
+    Update.abort();
   }
+#endif
+}
+
+static void WebUploadResponseHandler(AsyncWebServerRequest *request) {
+  if (rejectedConcurrentUploads.erase(request) != 0)
+  {
+    SendUploadJson(request, "error", "Upload is not allowed because another firmware upload is already in progress.");
+    return;
+  }
+  const bool forceConfirmation = request->url() == "/forceupdate";
+  if (!forceConfirmation && activeUploadRequest != request)
+  {
+    SendUploadJson(request, "error", "Upload is not allowed because the request did not contain a firmware file.");
+    return;
+  }
+  if (!forceConfirmation)
+  {
+    activeUploadRequest = nullptr;
+  }
+
+  if (uploadRejectReason.length() == 0 && (!uploadFinalChunkSeen || totalSize != uploadExpectedSize))
+  {
+    SetUploadRejectReason(String("Firmware upload is incomplete: received ") + totalSize +
+      " of " + uploadExpectedSize + " bytes.");
+  }
+
+  if (uploadRejectReason.length() == 0 && Update.hasError())
+  {
+    StreamString updateError;
+    Update.printError(updateError);
+    updateError.trim();
+    SetUploadRejectReason(String("Flash writer rejected the image: ") + updateError);
+  }
+
+#if defined(PLATFORM_ESP32)
+  if (uploadRejectReason.length() == 0)
+  {
+    String validationError;
+    if (!ValidateUploadedUnifiedConfiguration(validationError))
+    {
+      SetUploadRejectReason(validationError);
+    }
+  }
+#endif
+
+  if (uploadRejectReason.length() != 0)
+  {
+    abortActiveUpdate();
+    uploadAwaitingForce = false;
+    DBGLN("Firmware upload rejected: %s", uploadRejectReason.c_str());
+    SendUploadJson(request, "error", uploadRejectReason);
+    return;
+  }
+
+  const bool productMismatch = uploadedProductName.length() != 0 &&
+    uploadedProductName != String(product_name);
+  if (!force_update && (!target_seen || productMismatch))
+  {
+    uploadAwaitingForce = true;
+    String message = String("Current target: ") + (const char *)&target_name[4] + ".";
+    if (target_found.length() != 0)
+    {
+      message += String(" Uploaded image target: ") + target_found + ".";
+    }
+    if (productMismatch)
+    {
+      message += String(" Current product: ") + product_name +
+        ". Uploaded product: " + uploadedProductName + ".";
+    }
+    message += " Verify that the firmware is for this exact board before choosing Flash Anyway.";
+    SendUploadJson(request, "mismatch", message);
+    return;
+  }
+
+  uploadAwaitingForce = false;
+  if (!Update.end())
+  {
+    StreamString updateError;
+    Update.printError(updateError);
+    updateError.trim();
+    const String reason = String("Final firmware verification failed: ") + updateError;
+    DBGLN("%s", reason.c_str());
+    SendUploadJson(request, "error", reason);
+    return;
+  }
+
+  DBGLN("Update complete, rebooting");
+  String message = "Update complete and verified. ";
+#if defined(TARGET_RX)
+  message += "Keep power connected and wait for the LED to resume blinking.";
+#else
+  message += "Keep power connected while the device reboots.";
+#endif
+  SendUploadJson(request, "ok", message);
+  scheduleRebootTime(1500);
 }
 
 static void WebUploadDataHandler(AsyncWebServerRequest *request, const String& filename, size_t index, uint8_t *data, size_t len, bool final) {
-  force_update = force_update || request->hasArg("force");
   if (index == 0) {
     #if defined(TARGET_TX) && defined(PLATFORM_ESP32)
       WifiJoystick::StopJoystickService();
     #endif
 
-    size_t filesize = request->header("X-FileSize").toInt();
-    DBGLN("Update: '%s' size %u", filename.c_str(), filesize);
+    if (activeUploadRequest && activeUploadRequest != request)
+    {
+      rejectedConcurrentUploads.insert(request);
+      request->onDisconnect([request]() {
+        rejectedConcurrentUploads.erase(request);
+      });
+      return;
+    }
+    activeUploadRequest = request;
+    request->onDisconnect([request]() {
+      if (activeUploadRequest == request)
+      {
+        activeUploadRequest = nullptr;
+        if (!uploadAwaitingForce && Update.isRunning() && totalSize < uploadExpectedSize)
+        {
+          abortActiveUpdate();
+          SetUploadRejectReason("Firmware upload connection was interrupted before completion.");
+        }
+      }
+    });
+
+    uploadRejectReason.clear();
+    uploadedProductName.clear();
+    uploadExpectedSize = 0;
+    uploadFinalChunkSeen = false;
+    uploadAwaitingForce = false;
+    uploadedImageHeaderBytes = 0;
+    memset(uploadedImageHeader, 0, sizeof(uploadedImageHeader));
+    target_seen = false;
+    target_found.clear();
+    target_complete = false;
+    target_pos = 0;
+    totalSize = 0;
+    force_update = request->hasArg("force");
+
+    abortActiveUpdate();
+
+    if (!request->hasHeader("X-FileSize") ||
+        !ParseUploadSize(request->header("X-FileSize"), uploadExpectedSize))
+    {
+      SetUploadRejectReason("Upload is not allowed because X-FileSize is missing or invalid.");
+      return;
+    }
+    if (request->hasHeader("X-File-MD5") &&
+        !IsLowerHexDigest(request->header("X-File-MD5"), 32))
+    {
+      SetUploadRejectReason("Upload is not allowed because X-File-MD5 is invalid.");
+      return;
+    }
+
+    DBGLN("Update: '%s' size %u", filename.c_str(), uploadExpectedSize);
     #if defined(PLATFORM_ESP8266)
     Update.runAsync(true);
     uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
     DBGLN("Free space = %u", maxSketchSpace);
     UNUSED(maxSketchSpace); // for warning
     #endif
-    if (!Update.begin(filesize, U_FLASH)) { // pass the size provided
-      Update.printError(LOGGING_UART);
+    if (!Update.begin(uploadExpectedSize, U_FLASH)) {
+      StreamString updateError;
+      Update.printError(updateError);
+      updateError.trim();
+      SetUploadRejectReason(String("Upload is not allowed: ") + updateError);
+      return;
     }
-    target_seen = false;
-    target_found.clear();
-    target_complete = false;
-    target_pos = 0;
-    totalSize = 0;
+    if (request->hasHeader("X-File-MD5"))
+    {
+      String expectedMd5 = request->header("X-File-MD5");
+      expectedMd5.toLowerCase();
+      if (!Update.setMD5(expectedMd5.c_str()))
+      {
+        SetUploadRejectReason("Upload is not allowed because the MD5 checksum could not be initialized.");
+        abortActiveUpdate();
+        return;
+      }
+    }
   }
+
+  if (uploadRejectReason.length() != 0)
+  {
+    return;
+  }
+
+  if ((uint64_t)index + len > uploadExpectedSize)
+  {
+    SetUploadRejectReason("Upload contains more data than declared by X-FileSize.");
+    abortActiveUpdate();
+    return;
+  }
+
+  if (uploadedImageHeaderBytes < sizeof(uploadedImageHeader) && index < sizeof(uploadedImageHeader))
+  {
+    const size_t copyOffset = index;
+    const size_t copyLength = min(len, sizeof(uploadedImageHeader) - copyOffset);
+    memcpy(uploadedImageHeader + copyOffset, data, copyLength);
+    uploadedImageHeaderBytes = max(uploadedImageHeaderBytes, copyOffset + copyLength);
+  }
+
   if (len) {
     DBGVLN("writing %d", len);
     if (Update.write(data, len) == len) {
@@ -900,20 +1902,36 @@ static void WebUploadDataHandler(AsyncWebServerRequest *request, const String& f
       }
       totalSize += len;
     } else {
-      DBGLN("write failed to write %d", len);
+      StreamString updateError;
+      Update.printError(updateError);
+      updateError.trim();
+      SetUploadRejectReason(String("Flash write failed after ") + totalSize +
+        " bytes: " + updateError);
+      DBGLN("%s", uploadRejectReason.c_str());
     }
+  }
+  if (final)
+  {
+    uploadFinalChunkSeen = true;
   }
 }
 
 static void WebUploadForceUpdateHandler(AsyncWebServerRequest *request) {
-  target_seen = true;
   if (request->arg("action").equals("confirm")) {
+    if (!uploadAwaitingForce || !Update.isRunning())
+    {
+      SendUploadJson(request, "error", "There is no complete, structurally valid firmware upload waiting for confirmation.");
+      return;
+    }
+    force_update = true;
+    target_seen = true;
     WebUploadResponseHandler(request);
   } else {
     #if defined(PLATFORM_ESP32)
       Update.abort();
     #endif
-    request->send(200, "application/json", "{\"status\": \"ok\", \"msg\": \"Update cancelled\"}");
+    uploadAwaitingForce = false;
+    SendUploadJson(request, "ok", "Update cancelled; the current firmware was not replaced.");
   }
 }
 
@@ -1036,7 +2054,7 @@ static void startWiFi(unsigned long now)
     return;
   }
 
-  if (connectionState < FAILURE_STATES) {
+  if (connectionState < FAILURE_STATES && !flightControlWifiCoexist) {
     hwTimer::stop();
 #if defined(TARGET_RX) && defined(PLATFORM_ESP32)
     disableVTxSpi();
@@ -1058,7 +2076,9 @@ static void startWiFi(unsigned long now)
   WiFi.mode(WIFI_OFF);
   strcpy(station_ssid, firmwareOptions.home_wifi_ssid);
   strcpy(station_password, firmwareOptions.home_wifi_password);
-  if (station_ssid[0] == 0) {
+  // Coexistence keeps ELRS running. Expose the RX access point immediately
+  // so the device remains directly discoverable.
+  if (flightControlWifiCoexist || station_ssid[0] == 0) {
     changeTime = now;
     changeMode = WIFI_AP;
   }
@@ -1070,6 +2090,7 @@ static void startWiFi(unsigned long now)
   wifiStarted = true;
 }
 
+#if defined(WIFI_ENABLE_MDNS)
 static void startMDNS()
 {
   if (!MDNS.begin(wifi_hostname))
@@ -1141,6 +2162,7 @@ static void startMDNS()
     MDNS.addServiceTxt("elrs", "udp", "version", String(JOYSTICK_VERSION).c_str());
   #endif
 }
+#endif
 
 static void addCaptivePortalHandlers()
 {
@@ -1159,11 +2181,17 @@ static void addCaptivePortalHandlers()
         request->send(200);
     });
 
+    // Android AP connectivity check
+    server.on("/generate_204", [](AsyncWebServerRequest *request) {
+        request->send(204);
+    });
+    server.on("/gen_204", [](AsyncWebServerRequest *request) {
+        request->send(204);
+    });
+
     // URIs that should redirect to WebUpdateHandleRoot
     const char* rootUris[] = {
         "/",                             // Actual root
-        "/generate_204",                 // Android
-        "/gen_204",                      // Android
         "/library/test/success.html",    // Apple call home
         "/hotspot-detect.html",          // Apple call home
         "/connectivity-check.html",      // Ubuntu
@@ -1181,22 +2209,42 @@ static void addCaptivePortalHandlers()
 static void startServices()
 {
   if (servicesStarted) {
-    #if defined(PLATFORM_ESP32)
+    #if defined(PLATFORM_ESP32) && defined(WIFI_ENABLE_MDNS)
       MDNS.end();
       startMDNS();
     #endif
     return;
   }
 
+#if !defined(EXTERNAL_CONFIGURATOR_ONLY)
   for (auto asset : WEB_ASSETS)
   {
       server.on(asset.path, WebUpdateSendContent);
   }
+#endif
   server.on("/networks.json", WebUpdateSendNetworks);
   server.on("/sethome", WebUpdateSetHome);
   server.on("/forget", WebUpdateForget);
   server.on("/connect", WebUpdateConnect);
   server.on("/config", HTTP_GET, GetConfiguration);
+  server.on("/config", HTTP_OPTIONS, corsPreflightResponse);
+  server.on("/status.json", HTTP_GET, GetRuntimeStatus);
+  server.on("/status.json", HTTP_OPTIONS, corsPreflightResponse);
+  server.on("/target", HTTP_GET, WebUpdateGetTarget);
+  server.on("/target", HTTP_OPTIONS, corsPreflightResponse);
+#if defined(PLATFORM_ESP32_C3) && defined(TARGET_RX)
+  server.on("/am32/status", HTTP_GET, am32Status);
+  server.on("/am32/status", HTTP_OPTIONS, corsPreflightResponse);
+  server.on("/am32", HTTP_OPTIONS, corsPreflightResponse);
+  {
+    auto *am32Handler = new AsyncCallbackJsonWebHandler("/am32", am32Action);
+    am32Handler->setMaxContentLength(1024);
+    server.addHandler(am32Handler);
+  }
+#endif
+  #if defined(TARGET_RX) && defined(HAS_BASIC_FLIGHT_CONTROL)
+  server.on("/pwm-output", HTTP_OPTIONS, corsPreflightResponse);
+  #endif
   server.on("/access", WebUpdateAccessPoint);
   server.on("/firmware.bin", WebUpdateGetFirmware);
 
@@ -1212,9 +2260,13 @@ static void startServices()
   DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "*");
 
   server.on("/hardware.json", HTTP_GET | HTTP_POST, getFile, nullptr, putFile);
+  server.on("/hardware.json", HTTP_OPTIONS, corsPreflightResponse);
   server.on("/options.json", HTTP_GET, getFile);
+  server.on("/options.json", HTTP_OPTIONS, corsPreflightResponse);
   server.on("/reboot", HandleReboot);
+  server.on("/reboot", HTTP_OPTIONS, corsPreflightResponse);
   server.on("/reset", HandleReset);
+  server.on("/reset", HTTP_OPTIONS, corsPreflightResponse);
   #if defined(TARGET_TX) && defined(PLATFORM_ESP32)
     server.on("/udpcontrol", HTTP_POST, WebUdpControl);
   #endif
@@ -1223,16 +2275,22 @@ static void startServices()
   server.addHandler(new AsyncCallbackJsonWebHandler("/options.json", UpdateSettings));
   #if defined(TARGET_RX)
     server.addHandler(new AsyncCallbackJsonWebHandler("/voltage-sample", SampleVoltageSources));
+    #if defined(HAS_BASIC_FLIGHT_CONTROL)
+    server.addHandler(new AsyncCallbackJsonWebHandler("/pwm-output", UpdatePwmOutputRuntime));
+    #endif
   #endif
   #if defined(TARGET_TX)
     server.addHandler(new AsyncCallbackJsonWebHandler("/buttons", WebUpdateButtonColors));
     auto *handler = new AsyncCallbackJsonWebHandler("/import", ImportConfiguration);
     handler->setMaxContentLength(32768);
     server.addHandler(handler);
+    server.on("/buttons", HTTP_OPTIONS, corsPreflightResponse);
+    server.on("/import", HTTP_OPTIONS, corsPreflightResponse);
   #endif
 
   #if defined(RADIO_LR1121)
     server.on("/lr1121", HTTP_OPTIONS, corsPreflightResponse);
+    server.on("/lr1121.json", HTTP_OPTIONS, corsPreflightResponse);
     addLR1121Handlers(server);
   #endif
 
@@ -1245,14 +2303,20 @@ static void startServices()
   dnsServer.start(DNS_PORT, "*", ipAddress);
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
 
-  startMDNS();
+  #if defined(WIFI_ENABLE_MDNS)
+    startMDNS();
+  #endif
 
   #if defined(TARGET_TX) && defined(PLATFORM_ESP32)
     WifiJoystick::StartJoystickService();
   #endif
 
   servicesStarted = true;
+#if defined(WIFI_ENABLE_MDNS)
   DBGLN("HTTPUpdateServer ready! Open http://%s.local in your browser", wifi_hostname);
+#else
+  DBGLN("HTTPUpdateServer ready!");
+#endif
   #if defined(TARGET_RX)
   wifi2tcp.begin();
   #endif
@@ -1333,7 +2397,7 @@ static void HandleWebUpdate()
       default:
         break;
     }
-    #if defined(PLATFORM_ESP8266)
+    #if defined(PLATFORM_ESP8266) && defined(WIFI_ENABLE_MDNS)
       MDNS.notifyAPChange();
     #endif
     changeMode = WIFI_OFF;
@@ -1350,7 +2414,7 @@ static void HandleWebUpdate()
   if (servicesStarted)
   {
     dnsServer.processNextRequest();
-    #if defined(PLATFORM_ESP8266)
+    #if defined(PLATFORM_ESP8266) && defined(WIFI_ENABLE_MDNS)
       MDNS.update();
     #endif
 
@@ -1368,7 +2432,7 @@ static int start()
 
 static int event()
 {
-  if (connectionState == wifiUpdate || connectionState > FAILURE_STATES)
+  if (connectionState == wifiUpdate || connectionState > FAILURE_STATES || flightControlWifiCoexist)
   {
     if (!wifiStarted) {
       startWiFi(millis());
@@ -1380,6 +2444,8 @@ static int event()
     wifiStarted = false;
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+    wifiMode = WIFI_OFF;
+    changeMode = WIFI_OFF;
     #if defined(PLATFORM_ESP8266)
     WiFi.forceSleepBegin();
     #endif
@@ -1415,7 +2481,7 @@ static int timeout()
     return DURATION_IMMEDIATELY;
   }
   #elif defined(TARGET_RX)
-  if (firmwareOptions.wifi_auto_on_interval != -1 && !webserverPreventAutoStart && (connectionState == disconnected))
+  if (firmwareOptions.wifi_auto_on_interval != -1 && !webserverPreventAutoStart && (connectionState == disconnected || connectionState == radioFailed))
   {
     static bool pastAutoInterval = false;
     // If InBindingMode then wait at least 60 seconds before going into wifi,
@@ -1439,3 +2505,32 @@ device_t WIFI_device = {
   .timeout = timeout,
   .subscribe = EVENT_CONNECTION_CHANGED
 };
+
+#if defined(HAS_BASIC_FLIGHT_CONTROL) && defined(TARGET_RX) && defined(PLATFORM_ESP32)
+static void setFlightControlWifiState(bool coexist)
+{
+  if (flightControlWifiCoexist == coexist) return;
+  flightControlWifiCoexist = coexist;
+  if (!coexist) {
+    // Tear the coexistence interface down immediately when returning to RF.
+    if (wifiStarted) {
+      wifiStarted = false;
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      wifiMode = WIFI_OFF;
+      changeMode = WIFI_OFF;
+    }
+  }
+  devicesTriggerEvent(EVENT_CONNECTION_CHANGED);
+}
+
+void setFlightControlWifiCoexist(bool enabled)
+{
+  setFlightControlWifiState(enabled);
+}
+
+bool isFlightControlWifiCoexist()
+{
+  return flightControlWifiCoexist;
+}
+#endif

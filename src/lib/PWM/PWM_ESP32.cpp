@@ -281,6 +281,32 @@ void PWMController::setMicroseconds(pwm_channel_t channel, uint16_t microseconds
 #endif
 }
 
+void PWMController::setMicrosecondsPolarityInverted(pwm_channel_t channel, uint16_t microseconds)
+{
+    if (IS_LEDC_CHANNEL(channel))
+    {
+        auto ch = LEDC_CHANNEL(channel);
+        uint32_t maxRaw = (1U << ledc_config[ch].resolution_bits) - 1;
+        // Invert the pulse: normal mode outputs HIGH for `microseconds` then LOW.
+        // Inverted mode outputs LOW for `microseconds` then HIGH, which is the
+        // same as HIGH for (interval - microseconds).
+        uint32_t clamped = microseconds > ledc_config[ch].interval ? ledc_config[ch].interval : microseconds;
+        uint32_t inverted = ledc_config[ch].interval - clamped;
+        uint32_t raw = map(inverted, 0, ledc_config[ch].interval, 0, maxRaw);
+
+        setLedcMapped(channel, microseconds > 0, raw);
+    }
+#if SOC_MCPWM_SUPPORTED
+    else if (IS_MCPWM_CHANNEL(channel))
+    {
+        auto ch = MCPWM_CHANNEL(channel);
+        uint32_t refreshInterval = 1000000U / mcpwm_frequencies[ch];
+        uint32_t clamped = microseconds > refreshInterval ? refreshInterval : microseconds;
+        mcpwm_set_duty_in_us(mcpwm_config[ch].unit, mcpwm_config[ch].timer, mcpwm_config[ch].generator, refreshInterval - clamped);
+    }
+#endif
+}
+
 void PWMController::feedWatchdog()
 {
 }

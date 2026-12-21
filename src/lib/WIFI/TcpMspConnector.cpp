@@ -86,7 +86,80 @@ void TcpMspConnector::clientDisconnect(AsyncClient *client)
 void TcpMspConnector::processData(AsyncClient *client, void *data, const size_t len)
 {
     TCPclient = client;
-    msp2crsf->parse(this, (uint8_t *)data, len, CRSF_ADDRESS_BLUETOOTH_WIFI, CRSF_ADDRESS_FLIGHT_CONTROLLER);
+    if (!handleLocalMspRequest((const uint8_t *)data, (uint16_t)len))
+    {
+        msp2crsf->parse(this, (uint8_t *)data, len, CRSF_ADDRESS_BLUETOOTH_WIFI, CRSF_ADDRESS_FLIGHT_CONTROLLER);
+    }
+}
+
+bool TcpMspConnector::handleLocalMspRequest(const uint8_t *data, uint16_t len)
+{
+    if (len < 9 || data[0] != '$' || data[1] != 'X' || data[2] != '<')
+    {
+        return false;
+    }
+
+    const uint16_t function = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
+    const uint16_t payloadLen = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+    if ((uint16_t)(payloadLen + 9) != len)
+    {
+        return false;
+    }
+
+    uint8_t crc = 0;
+    for (uint16_t i = 3; i < len - 1; i++)
+    {
+        crc = crc8_dvb_s2(crc, data[i]);
+    }
+    if (crc != data[len - 1])
+    {
+        return false;
+    }
+
+    if (localMspHandler == nullptr)
+    {
+        return false;
+    }
+
+    uint8_t responsePayload[64];
+    uint16_t responsePayloadLen = 0;
+    if (!localMspHandler(function, &data[8], payloadLen,
+        responsePayload, sizeof(responsePayload), responsePayloadLen) ||
+        responsePayloadLen > sizeof(responsePayload))
+    {
+        return false;
+    }
+
+    writeMspResponse(function, responsePayload, responsePayloadLen);
+    return true;
+}
+
+void TcpMspConnector::writeMspResponse(uint16_t function, const uint8_t *payload, uint16_t payloadLen)
+{
+    if (TCPclient == nullptr)
+    {
+        return;
+    }
+    uint8_t frame[80];
+    uint16_t offset = 0;
+    frame[offset++] = '$';
+    frame[offset++] = 'X';
+    frame[offset++] = '>';
+    frame[offset++] = 0;
+    frame[offset++] = function & 0xFF;
+    frame[offset++] = function >> 8;
+    frame[offset++] = payloadLen & 0xFF;
+    frame[offset++] = payloadLen >> 8;
+    memcpy(&frame[offset], payload, payloadLen);
+    offset += payloadLen;
+
+    uint8_t crc = 0;
+    for (uint16_t i = 3; i < offset; i++)
+    {
+        crc = crc8_dvb_s2(crc, frame[i]);
+    }
+    frame[offset++] = crc;
+    TCPclient->write((const char *)frame, offset);
 }
 
 void TcpMspConnector::forwardMessage(const crsf_header_t *message)
